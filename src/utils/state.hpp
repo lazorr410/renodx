@@ -295,41 +295,31 @@ static void ReplayPushDescriptors(
     reshade::api::pipeline_layout layout,
     uint32_t layout_param,
     const reshade::api::descriptor_table_update& update) {
-  cmd_list->push_descriptors(stages, layout, layout_param, update);
-
   if (update.type == reshade::api::descriptor_type::buffer_unordered_access_view
       && update.binding == 0u
       && update.array_offset == 0u
       && update.count == 1u
       && renodx::utils::bitwise::HasAnyFlag(stages, reshade::api::shader_stage::all_graphics)
       && cmd_list->get_device()->get_api() == reshade::api::device_api::d3d12) {
-    bool is_root_descriptor = false;
-    renodx::utils::pipeline_layout::GetPipelineLayoutData(
-        layout,
-        [&](const auto* layout_data) {
-          if (layout_param >= layout_data->params.size()) return;
-          const auto& param = layout_data->params[layout_param];
-          if (param.type != reshade::api::pipeline_layout_param_type::push_descriptors) return;
-          is_root_descriptor = param.push_descriptors.binding == 0u
-                               && param.push_descriptors.count == 1u
-                               && param.push_descriptors.type
-                                      == reshade::api::descriptor_type::buffer_unordered_access_view;
-        });
+    const auto gpu_address = cmd_list->get_device()->get_resource_view_gpu_address(
+        *static_cast<const reshade::api::resource_view*>(update.descriptors));
+    assert(gpu_address != 0u);
+    if (gpu_address == 0u) return;
 
-    if (is_root_descriptor) {
-      const auto gpu_address = cmd_list->get_device()->get_resource_view_gpu_address(
-          *static_cast<const reshade::api::resource_view*>(update.descriptors));
-      assert(gpu_address != 0u);
-      if (gpu_address == 0u) return;
-
-      // ReShade 6.7.3 incorrectly uses SetGraphicsRootShaderResourceView for
-      // this case. Keep its bookkeeping call above, then correct the native
-      // graphics root argument.
-      auto* native_cmd_list = reinterpret_cast<ID3D12GraphicsCommandList*>(
-          static_cast<uintptr_t>(cmd_list->get_native()));
-      native_cmd_list->SetGraphicsRootUnorderedAccessView(layout_param, gpu_address);
+    // This shape is always a root descriptor in ReShade's D3D12 backend.
+    // Establish its signature without issuing the backend's erroneous SRV write.
+    cmd_list->bind_descriptor_tables(stages, layout, 0u, 0u, nullptr);
+    auto* native_cmd_list = reinterpret_cast<ID3D12GraphicsCommandList*>(
+        static_cast<uintptr_t>(cmd_list->get_native()));
+    native_cmd_list->SetGraphicsRootUnorderedAccessView(layout_param, gpu_address);
+    if (bitwise::HasAnyFlag(
+            stages,
+            reshade::api::shader_stage::all_compute | reshade::api::shader_stage::all_ray_tracing)) {
+      native_cmd_list->SetComputeRootUnorderedAccessView(layout_param, gpu_address);
     }
+    return;
   }
+  cmd_list->push_descriptors(stages, layout, layout_param, update);
 }
 
 struct PushedDescriptorSlots {
@@ -3376,6 +3366,146 @@ inline CommandListSnapshotData* GetTrackedSnapshotData(
   return WithCommandListState(handle, [](auto& state) -> CommandListSnapshotData* { return &state.snapshot; });
 }
 }  // namespace internal
+
+// Fixed-size, allocation-free snapshot of active D3D12 root arguments for one
+// root domain (graphics or compute). Used by selective pipeline injection to
+// switch to a private root signature for a single command and restore cleanly.
+struct D3D12RootSnapshot {
+  reshade::api::command_list* command_list = nullptr;
+  reshade::api::pipeline_layout original_layout = {0u};
+  reshade::api::pipeline original_pipeline = {0u};
+  reshade::api::pipeline_stage original_pipeline_stages = reshade::api::pipeline_stage::all;
+  bool is_dispatch = false;
+  uint64_t known_arguments = 0u;
+  uint64_t table_mask = 0u;
+  uint64_t descriptor_mask = 0u;
+  uint64_t constant_mask = 0u;
+  std::array<reshade::api::descriptor_table, D3D12_ROOT_PARAMETER_COUNT> descriptor_tables = {};
+  std::array<D3D12RootDescriptor, D3D12_ROOT_PARAMETER_COUNT> root_descriptors = {};
+  internal::D3D12RootConstants root_constants;
+
+  // The caller must supply a layout preserving every original root-parameter index.
+  void Apply(reshade::api::pipeline_layout target_layout) const {
+    assert(command_list != nullptr && target_layout.handle != 0u);
+    if (command_list == nullptr || target_layout.handle == 0u) return;
+    const auto stages = (is_dispatch
+                             ? (reshade::api::shader_stage::all_compute | reshade::api::shader_stage::all_ray_tracing)
+                             : reshade::api::shader_stage::all_graphics);
+    command_list->bind_descriptor_tables(stages, target_layout, 0u, 0u, nullptr);
+    for (uint64_t mask = table_mask; mask != 0u; mask &= mask - 1u) {
+      const auto param = static_cast<uint32_t>(std::countr_zero(mask));
+      command_list->bind_descriptor_tables(stages, target_layout, param, 1u, &descriptor_tables[param]);
+    }
+    for (uint64_t mask = descriptor_mask; mask != 0u; mask &= mask - 1u) {
+      const auto param = static_cast<uint32_t>(std::countr_zero(mask));
+      const auto& descriptor = root_descriptors[param];
+      ReplayPushDescriptors(
+          command_list,
+          stages,
+          target_layout,
+          param,
+          {
+              .count = 1u,
+              .type = descriptor.type,
+              .descriptors = (descriptor.type == reshade::api::descriptor_type::constant_buffer
+                                  ? static_cast<const void*>(&descriptor.buffer)
+                                  : static_cast<const void*>(&descriptor.view)),
+          });
+    }
+    if (constant_mask != 0u) {
+      root_constants.Apply(command_list, stages, target_layout);
+    }
+  }
+
+  void RestorePipeline() const {
+    if (command_list == nullptr || original_pipeline.handle == 0u) return;
+    command_list->bind_pipeline(original_pipeline_stages, original_pipeline);
+  }
+};
+
+[[nodiscard]] inline bool CaptureD3D12RootSnapshot(
+    reshade::api::command_list* cmd_list,
+    reshade::api::pipeline_layout original_layout,
+    reshade::api::pipeline original_pipeline,
+    bool is_dispatch,
+    D3D12RootSnapshot* out_snapshot,
+    CommandListStateCache* cache = nullptr) {
+  if (cmd_list == nullptr || out_snapshot == nullptr || original_layout.handle == 0u) return false;
+  const auto* handle = internal::GetCommandListStateHandle(cmd_list, cache);
+  if (handle == nullptr || handle->api != reshade::api::device_api::d3d12) return false;
+
+  const auto& state = *static_cast<const internal::CommandListState<reshade::api::device_api::d3d12>*>(handle->state);
+  const size_t domain = (is_dispatch ? COMPUTE_ROOT_DOMAIN : GRAPHICS_ROOT_DOMAIN);
+  const auto root_layout = (is_dispatch ? state.snapshot.compute_root_pipeline_layout
+                                        : state.snapshot.graphics_root_pipeline_layout);
+  if (root_layout != original_layout) return false;
+  const auto table_layout = (is_dispatch ? state.snapshot.compute_pipeline_layout
+                                         : state.snapshot.graphics_pipeline_layout);
+  if (table_layout.handle != 0u && table_layout != original_layout) return false;
+  if (!state.snapshot.push_states.empty()) {
+    const auto& push_state = state.snapshot.push_states[domain];
+    if (push_state.has_unresolved_descriptors
+        || (push_state.layout.handle != 0u && push_state.layout != original_layout)) {
+      return false;
+    }
+    for (size_t index = 0u; index < push_state.descriptor_count; ++index) {
+      if (push_state.descriptors[index].count != 0u) return false;
+    }
+  }
+
+  out_snapshot->command_list = cmd_list;
+  out_snapshot->original_layout = original_layout;
+  out_snapshot->original_pipeline = original_pipeline;
+  out_snapshot->original_pipeline_stages = (state.bound_pipelines.has(domain)
+                                                ? state.bound_pipelines.get(domain).stages
+                                                : (is_dispatch ? reshade::api::pipeline_stage::all_compute
+                                                               : reshade::api::pipeline_stage::all_graphics));
+  out_snapshot->is_dispatch = is_dispatch;
+  out_snapshot->table_mask = 0u;
+  out_snapshot->descriptor_mask = 0u;
+  out_snapshot->constant_mask = 0u;
+
+  const auto& tables = (is_dispatch ? state.snapshot.compute_descriptor_tables
+                                    : state.snapshot.graphics_descriptor_tables);
+  for (const auto& [param, table] : tables.entries()) {
+    out_snapshot->descriptor_tables[param] = table;
+    out_snapshot->table_mask |= uint64_t{1} << param;
+  }
+
+  const auto& roots = state.snapshot.root_descriptor_storage[domain];
+  for (const auto& [param, descriptor] : roots.entries()) {
+    out_snapshot->root_descriptors[param] = descriptor;
+    out_snapshot->descriptor_mask |= uint64_t{1} << param;
+  }
+
+  const auto& source_constants = state.recording[0].root_constants[domain];
+  out_snapshot->root_constants.Clear();
+  for (const auto& [param, parameter] : source_constants.parameters.entries()) {
+    out_snapshot->constant_mask |= uint64_t{1} << param;
+    out_snapshot->root_constants.parameters.set(
+        param,
+        internal::D3D12RootConstants::ParameterRange{
+            .offset = static_cast<uint8_t>(out_snapshot->root_constants.used),
+            .count = parameter.count});
+    uint32_t slot = parameter.head;
+    for (uint32_t word = 0u; word < parameter.count; ++word) {
+      if (source_constants.values.has(slot)) {
+        out_snapshot->root_constants.values.set(
+            out_snapshot->root_constants.used + word,
+            source_constants.values.get(slot));
+      }
+      if (word + 1u < parameter.count) {
+        slot = source_constants.next[slot];
+      }
+    }
+    out_snapshot->root_constants.used += parameter.count;
+  }
+
+  out_snapshot->known_arguments = out_snapshot->table_mask
+                                  | out_snapshot->descriptor_mask
+                                  | out_snapshot->constant_mask;
+  return true;
+}
 
 inline reshade::api::pipeline GetBoundShaderPipeline(
     reshade::api::command_list* cmd_list,

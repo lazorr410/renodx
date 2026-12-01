@@ -93,6 +93,7 @@ using DeviceShaderKey = std::pair<reshade::api::device*, uint32_t>;
 using ShaderBytecodeMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, std::span<const uint8_t>, std::shared_mutex>;
 using ShaderPipelineHandleSet = cross_addon::unordered_set<uint64_t>;
 using ShaderPipelineHandlesMap = cross_addon::parallel_flat_hash_map<DeviceShaderKey, ShaderPipelineHandleSet, std::shared_mutex>;
+using ConfigureReplacementCallback = void (*)(PipelineShaderDetails*, std::span<const pipeline::PipelineShaderHashEntry>);
 
 namespace internal {
 struct __declspec(uuid("5034968b-31f6-401d-a43b-68841aa55dec")) SharedData {
@@ -104,10 +105,27 @@ struct __declspec(uuid("5034968b-31f6-401d-a43b-68841aa55dec")) SharedData {
   bool use_shader_cache = false;
   bool use_pipeline_lookup = false;
   ShaderPipelineHandlesMap shader_pipeline_handles;
+  std::shared_mutex configure_replacement_mutex;
+  cross_addon::vector<ConfigureReplacementCallback> configure_replacement_callbacks;
 };
 
 static cross_addon::Shared<SharedData> shared;
 }  // namespace internal
+
+static void RegisterConfigureReplacementCallback(ConfigureReplacementCallback callback) {
+  if (internal::shared.data == nullptr || callback == nullptr) return;
+  const std::unique_lock lock(internal::shared.data->configure_replacement_mutex);
+  auto& callbacks = internal::shared.data->configure_replacement_callbacks;
+  if (std::ranges::find(callbacks, callback) == callbacks.end()) {
+    callbacks.push_back(callback);
+  }
+}
+
+static void UnregisterConfigureReplacementCallback(ConfigureReplacementCallback callback) {
+  if (internal::shared.data == nullptr || callback == nullptr) return;
+  const std::unique_lock lock(internal::shared.data->configure_replacement_mutex);
+  std::erase(internal::shared.data->configure_replacement_callbacks, callback);
+}
 
 template <typename F>
 static void ForEachRuntimeReplacement(reshade::api::device* device, F&& callback) {
@@ -168,6 +186,21 @@ inline PipelineShaderDetails::PipelineShaderDetails(
       this->descriptor_push_locations.emplace(binding, location);
     }
   });
+  {
+    std::vector<shader::ConfigureReplacementCallback> callbacks;
+    {
+      const std::shared_lock lock(shader::internal::shared.data->configure_replacement_mutex);
+      const auto& registered = shader::internal::shared.data->configure_replacement_callbacks;
+      callbacks.assign(registered.begin(), registered.end());
+    }
+    for (const auto callback : callbacks) {
+      callback(this, shader_details);
+    }
+  }
+  if (this->replacement_blocked) {
+    this->initialized_replacement = true;
+    return;
+  }
   reshade::api::pipeline_subobject* replacement_subobjects = nullptr;
   for (const auto& identity : shader_details) {
     const uint32_t i = identity.subobject_index;
@@ -302,6 +335,13 @@ inline PipelineShaderDetails::PipelineShaderDetails(
     if (built_pipeline_ok) {
       this->initialized_replacement = true;
       this->replacement_pipeline = new_pipeline;
+      return;
+    }
+
+    if (this->command_scoped) {
+      this->replacement_blocked = true;
+      this->initialized_replacement = true;
+      this->replacement_stages = static_cast<reshade::api::pipeline_stage>(0u);
       return;
     }
 
@@ -462,9 +502,14 @@ static bool WithReplacementPipeline(const reshade::api::pipeline& pipeline, F&& 
   reshade::api::pipeline_subobject* subobjects = nullptr;
   uint32_t subobject_count = 0u;
   bool resolved = false;
+  bool blocked = false;
   pipeline::GetPipelineInfo(pipeline, [&](const auto& info) {
     const auto& details = info.details;
     if (details.destroyed) return;
+    if (details.replacement_blocked) {
+      blocked = true;
+      return;
+    }
     generation = info.generation;
     revision = details.replacement_revision;
     if (details.is_replacement) {
@@ -487,7 +532,7 @@ static bool WithReplacementPipeline(const reshade::api::pipeline& pipeline, F&& 
       subobjects = pipeline::ClonePipelineSubObjects(details.subobjects.data(), subobject_count);
     }
   });
-  if (generation == 0u) return false;
+  if (blocked || generation == 0u) return false;
   if (resolved) {
     std::invoke(callback, replacement, stages);
     return true;
@@ -977,7 +1022,9 @@ inline std::optional<reshade::api::pipeline> OnBindPipelineForReplacement(
 
   if (info != nullptr) {
     const auto& details = info->details;
-    if (details.destroyed || details.is_replacement) return reshade::api::pipeline{0u};
+    if (details.destroyed || details.is_replacement || details.command_scoped || details.replacement_blocked) {
+      return reshade::api::pipeline{0u};
+    }
     if (!details.initialized_replacement
         || (details.replacement_stages != static_cast<reshade::api::pipeline_stage>(0u)
             && details.replacement_pipeline.handle == 0u)) {

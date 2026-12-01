@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -192,6 +193,9 @@ static thread_local std::unordered_map<uint64_t, std::vector<std::vector<reshade
 static float* shader_injection = nullptr;
 static size_t shader_injection_size = 0;
 static bool use_pipeline_layout_cloning = false;
+// D3D12 direct commands only; other APIs retain their legacy injection paths.
+static bool use_selective_pipeline_injection = false;
+static std::atomic<bool> profile_selective_pipeline_injection = false;
 static bool manual_shader_scheduling = false;
 static bool force_pipeline_cloning = false;
 [[deprecated]] static bool trace_unmodified_shaders = false;  // Deprecated/dead no-op.
@@ -231,6 +235,275 @@ struct __declspec(uuid("018e7b9c-23fd-7863-baf8-a8dad2a6db9d")) DeviceData {
   reshade::api::buffer_range root_signature_buffer_range = {};
   std::shared_ptr<std::shared_mutex> root_signature_buffer_mutex = std::make_shared<std::shared_mutex>();
 };
+
+struct SelectiveLayout {
+  reshade::api::device* device = nullptr;
+  reshade::api::pipeline_layout layout = {0u};
+  int32_t injection_index = -1;
+  bool native_owned = false;
+
+  ~SelectiveLayout() {
+    if (layout.handle != 0u) {
+      if (native_owned) {
+        reinterpret_cast<ID3D12RootSignature*>(static_cast<uintptr_t>(layout.handle))->Release();
+      } else {
+        device->destroy_pipeline_layout(layout);
+      }
+    }
+  }
+};
+
+struct SelectiveProfileSample {
+  uint32_t shader_hash = 0u;
+  uint64_t attempts = 0u;
+  uint64_t applied = 0u;
+  uint64_t restores = 0u;
+  uint64_t prepare_ticks = 0u;
+  uint64_t restore_ticks = 0u;
+};
+
+struct SelectiveProfileWindow {
+  static constexpr size_t MAX_SHADERS = 64u;
+  std::array<SelectiveProfileSample, MAX_SHADERS> shaders = {};
+  size_t shader_count = 0u;
+  SelectiveProfileSample overflow = {};
+
+  SelectiveProfileSample& Entry(uint32_t shader_hash) {
+    for (size_t index = 0u; index < shader_count; ++index) {
+      if (shaders[index].shader_hash == shader_hash) return shaders[index];
+    }
+    if (shader_count < MAX_SHADERS) {
+      auto& sample = shaders[shader_count++];
+      sample.shader_hash = shader_hash;
+      return sample;
+    }
+    return overflow;
+  }
+};
+
+struct CapturedD3D12RootSignature {
+  UINT node_mask = 0u;
+  std::vector<uint8_t> blob;
+};
+
+using D3D12CreateRootSignatureFn = HRESULT(STDMETHODCALLTYPE*)(
+    ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
+
+struct SelectiveD3D12RootSignatureHookState {
+  std::shared_mutex mutex;
+  struct VtableHook {
+    void** slot_address = nullptr;
+    D3D12CreateRootSignatureFn original = nullptr;
+    size_t ref_count = 0u;
+  };
+  std::unordered_map<void**, VtableHook> vtable_hooks;
+  std::unordered_map<reshade::api::device*, void**> device_vtables;
+};
+
+// Injection requirements are immutable and uniform for this module's selective mode.
+static utils::data::ParallelFlatHashMap<
+    std::pair<reshade::api::device*, uint64_t>, std::shared_ptr<SelectiveLayout>, std::shared_mutex>
+    selective_layouts;
+static utils::data::ParallelFlatHashMap<
+    uint64_t, std::shared_ptr<SelectiveLayout>, std::shared_mutex>
+    selective_pipeline_layouts;
+static std::shared_mutex selective_retirement_mutex;
+static std::vector<std::shared_ptr<SelectiveLayout>> retired_selective_layouts;
+static std::shared_mutex selective_profile_mutex;
+static std::unordered_map<reshade::api::device*, SelectiveProfileWindow> selective_profile_windows;
+static SelectiveD3D12RootSignatureHookState selective_root_sig_hooks;
+static utils::data::ParallelFlatHashMap<
+    std::pair<ID3D12Device*, uint64_t>, CapturedD3D12RootSignature, std::shared_mutex>
+    captured_d3d12_root_signatures;
+static thread_local bool in_selective_root_signature_create = false;
+
+static void RetireSelectiveLayout(std::shared_ptr<SelectiveLayout> layout) {
+  if (layout == nullptr) return;
+  const std::unique_lock lock(selective_retirement_mutex);
+  retired_selective_layouts.push_back(std::move(layout));
+}
+
+static void CollectSelectiveLayouts(reshade::api::device* device) {
+  std::vector<std::shared_ptr<SelectiveLayout>> retired;
+  {
+    const std::unique_lock lock(selective_retirement_mutex);
+    std::erase_if(retired_selective_layouts, [&](auto& layout) {
+      if (layout->device != device) return false;
+      retired.push_back(std::move(layout));
+      return true;
+    });
+  }
+  // D3D12 destruction notifications hold the driver's root-signature cache lock.
+  // Release only from an outer Present/device teardown, never from those callbacks.
+}
+
+static bool ReplaceVtablePointer(void** slot_address, void* expected, void* replacement) {
+  DWORD old_protection = 0u;
+  if (VirtualProtect(slot_address, sizeof(*slot_address), PAGE_READWRITE, &old_protection) == FALSE) {
+    return false;
+  }
+  void* observed = InterlockedCompareExchangePointer(
+      reinterpret_cast<void* volatile*>(slot_address), replacement, expected);
+  DWORD ignored = 0u;
+  (void)VirtualProtect(slot_address, sizeof(*slot_address), old_protection, &ignored);
+  return observed == expected;
+}
+
+static HRESULT STDMETHODCALLTYPE HookedD3D12CreateRootSignature(
+    ID3D12Device* self,
+    UINT node_mask,
+    const void* blob_with_root_signature,
+    SIZE_T blob_length_in_bytes,
+    REFIID riid,
+    void** ppv_root_signature) {
+  D3D12CreateRootSignatureFn original = nullptr;
+  if (self != nullptr) {
+    auto** vtable = *reinterpret_cast<void***>(self);
+    const std::shared_lock lock(selective_root_sig_hooks.mutex);
+    if (const auto it = selective_root_sig_hooks.vtable_hooks.find(vtable);
+        it != selective_root_sig_hooks.vtable_hooks.end()) {
+      original = it->second.original;
+    }
+  }
+  if (original == nullptr) return E_FAIL;
+
+  const HRESULT hr = original(
+      self, node_mask, blob_with_root_signature, blob_length_in_bytes, riid, ppv_root_signature);
+  if (SUCCEEDED(hr)
+      && !in_selective_root_signature_create
+      && ppv_root_signature != nullptr
+      && *ppv_root_signature != nullptr
+      && blob_with_root_signature != nullptr
+      && blob_length_in_bytes != 0u) {
+    ID3D12RootSignature* root_sig = nullptr;
+    if (riid == __uuidof(ID3D12RootSignature)) {
+      root_sig = static_cast<ID3D12RootSignature*>(*ppv_root_signature);
+    } else if (SUCCEEDED(static_cast<IUnknown*>(*ppv_root_signature)->QueryInterface(IID_PPV_ARGS(&root_sig)))) {
+      root_sig->Release();
+    }
+    if (root_sig != nullptr) {
+      const auto* bytes = static_cast<const uint8_t*>(blob_with_root_signature);
+      captured_d3d12_root_signatures.insert_or_assign(
+          {self, reinterpret_cast<uint64_t>(root_sig)},
+          CapturedD3D12RootSignature{
+              .node_mask = node_mask,
+              .blob = std::vector<uint8_t>(bytes, bytes + blob_length_in_bytes),
+          });
+    }
+  }
+  return hr;
+}
+
+static void InstallSelectiveD3D12RootSignatureHook(reshade::api::device* device) {
+  auto* native_device = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(device->get_native()));
+  if (native_device == nullptr) return;
+  auto** vtable = *reinterpret_cast<void***>(native_device);
+  if (vtable == nullptr) return;
+
+  constexpr size_t CREATE_ROOT_SIGNATURE_SLOT = 16u;
+  const std::unique_lock lock(selective_root_sig_hooks.mutex);
+  if (selective_root_sig_hooks.device_vtables.contains(device)) return;
+  auto& hook = selective_root_sig_hooks.vtable_hooks[vtable];
+  if (hook.ref_count == 0u) {
+    void** slot_address = vtable + CREATE_ROOT_SIGNATURE_SLOT;
+    void* original = *slot_address;
+    void* replacement = reinterpret_cast<void*>(&HookedD3D12CreateRootSignature);
+    if (original == nullptr || original == replacement
+        || !ReplaceVtablePointer(slot_address, original, replacement)) {
+      selective_root_sig_hooks.vtable_hooks.erase(vtable);
+      return;
+    }
+    hook.slot_address = slot_address;
+    hook.original = reinterpret_cast<D3D12CreateRootSignatureFn>(original);
+  }
+  ++hook.ref_count;
+  selective_root_sig_hooks.device_vtables.emplace(device, vtable);
+}
+
+static void UninstallSelectiveD3D12RootSignatureHook(reshade::api::device* device) {
+  const std::unique_lock lock(selective_root_sig_hooks.mutex);
+  const auto device_it = selective_root_sig_hooks.device_vtables.find(device);
+  if (device_it == selective_root_sig_hooks.device_vtables.end()) return;
+  auto** vtable = device_it->second;
+  selective_root_sig_hooks.device_vtables.erase(device_it);
+
+  const auto hook_it = selective_root_sig_hooks.vtable_hooks.find(vtable);
+  if (hook_it == selective_root_sig_hooks.vtable_hooks.end()) return;
+  if (--hook_it->second.ref_count == 0u) {
+    (void)ReplaceVtablePointer(
+        hook_it->second.slot_address,
+        reinterpret_cast<void*>(&HookedD3D12CreateRootSignature),
+        reinterpret_cast<void*>(hook_it->second.original));
+    selective_root_sig_hooks.vtable_hooks.erase(hook_it);
+  }
+}
+
+static void UninstallAllSelectiveD3D12RootSignatureHooks() {
+  const std::unique_lock lock(selective_root_sig_hooks.mutex);
+  for (const auto& [vtable, hook] : selective_root_sig_hooks.vtable_hooks) {
+    (void)vtable;
+    if (hook.slot_address != nullptr && hook.original != nullptr) {
+      (void)ReplaceVtablePointer(
+          hook.slot_address,
+          reinterpret_cast<void*>(&HookedD3D12CreateRootSignature),
+          reinterpret_cast<void*>(hook.original));
+    }
+  }
+  selective_root_sig_hooks.vtable_hooks.clear();
+  selective_root_sig_hooks.device_vtables.clear();
+}
+
+static void OnDestroySelectiveDevice(reshade::api::device* device) {
+  std::vector<std::pair<reshade::api::device*, uint64_t>> layout_keys;
+  selective_layouts.for_each([&](const auto& entry) {
+    if (entry.first.first == device) {
+      layout_keys.push_back(entry.first);
+    }
+  });
+  for (const auto& key : layout_keys) {
+    std::shared_ptr<SelectiveLayout> retired;
+    selective_layouts.erase_if(key, [&](auto& entry) {
+      retired = std::move(entry.second);
+      return true;
+    });
+    RetireSelectiveLayout(std::move(retired));
+  }
+
+  std::vector<uint64_t> pipelines;
+  selective_pipeline_layouts.for_each([&](const auto& entry) {
+    if (entry.second != nullptr && entry.second->device == device) {
+      pipelines.push_back(entry.first);
+    }
+  });
+  for (const auto pipeline : pipelines) {
+    std::shared_ptr<SelectiveLayout> retired;
+    selective_pipeline_layouts.erase_if(pipeline, [&](auto& entry) {
+      retired = std::move(entry.second);
+      return true;
+    });
+    RetireSelectiveLayout(std::move(retired));
+  }
+
+  if (auto* native_device = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(device->get_native()));
+      native_device != nullptr) {
+    std::vector<std::pair<ID3D12Device*, uint64_t>> blob_keys;
+    captured_d3d12_root_signatures.for_each([&](const auto& entry) {
+      if (entry.first.first == native_device) {
+        blob_keys.push_back(entry.first);
+      }
+    });
+    for (const auto& key : blob_keys) {
+      captured_d3d12_root_signatures.erase(key);
+    }
+  }
+
+  {
+    const std::unique_lock lock(selective_profile_mutex);
+    selective_profile_windows.erase(device);
+  }
+  CollectSelectiveLayouts(device);
+  UninstallSelectiveD3D12RootSignatureHook(device);
+}
 
 static void OnInitDevice(reshade::api::device* device) {
   std::stringstream s;
@@ -552,6 +825,9 @@ static void OnInitDevice(reshade::api::device* device) {
     case reshade::api::device_api::d3d12:
       data->use_pipeline_layout_cloning = use_pipeline_layout_cloning;
       data->expected_constant_buffer_space = expected_constant_buffer_space;
+      if (use_selective_pipeline_injection && device_api == reshade::api::device_api::d3d12) {
+        InstallSelectiveD3D12RootSignatureHook(device);
+      }
       break;
     default:
       // Guard against unsupported APIs
@@ -565,6 +841,9 @@ static void OnDestroyDevice(reshade::api::device* device) {
   s << reinterpret_cast<uintptr_t>(device);
   s << ")";
   reshade::log::message(reshade::log::level::info, s.str().c_str());
+  if (use_selective_pipeline_injection) {
+    OnDestroySelectiveDevice(device);
+  }
   if (auto* data = renodx::utils::data::Get<DeviceData>(device); data != nullptr) {
     if (data->shared_buffer_range_resource.handle != 0u) {
       device->destroy_resource(data->shared_buffer_range_resource);
@@ -670,10 +949,13 @@ static std::vector<uint32_t> GetVulkanDescriptorSetParamIndexes(
 }
 
 // Shader Injection
-static bool OnCreatePipelineLayout(
+static bool BuildPipelineLayoutInjection(
     reshade::api::device* device,
-    uint32_t& param_count,
-    reshade::api::pipeline_layout_param*& params) {
+    uint32_t* output_param_count,
+    reshade::api::pipeline_layout_param** output_params,
+    bool require_full_injection) {
+  auto param_count = *output_param_count;
+  auto* params = *output_params;
   uint32_t cbv_index = 0;
   uint32_t pc_count = 0;
   uint32_t pdss_index = -1;
@@ -1095,13 +1377,25 @@ static bool OnCreatePipelineLayout(
       s << ", descriptor_injection_cost: " << descriptor_injection_cost;
       s << " )";
       reshade::log::message(reshade::log::level::warning, s.str().c_str());
-      if (!allow_undersized_shader_injection) {
+      if (require_full_injection || !allow_undersized_shader_injection) {
         return false;
       }
     }
   }
 
   if (has_descriptor_injection) {
+    if (device_api == reshade::api::device_api::d3d12
+        && !has_push_constant_injection
+        && dword_count + descriptor_injection_cost > 64u) {
+      std::stringstream s;
+      s << "mods::shader::OnCreatePipelineLayout(";
+      s << "no dword budget left for descriptor injection";
+      s << ", root_dwords: " << dword_count;
+      s << ", descriptor_injection_cost: " << descriptor_injection_cost;
+      s << ")";
+      reshade::log::message(reshade::log::level::warning, s.str().c_str());
+      return false;
+    }
     descriptor_injection_index = insert_index;
     if (is_vulkan) {
       // For Vulkan: Add empty descriptor params for sets beyond the existing sets
@@ -1120,6 +1414,8 @@ static bool OnCreatePipelineLayout(
   created_params.push_back(std::move(new_params));
   params = created_params.back().data();
   param_count = new_count;
+  *output_params = params;
+  *output_param_count = param_count;
 
   const uint32_t final_dword_count = dword_count + constant_injection_cost + descriptor_injection_cost;
   std::stringstream s;
@@ -1164,12 +1460,319 @@ static bool OnCreatePipelineLayout(
   return true;
 }
 
+static bool OnCreatePipelineLayout(
+    reshade::api::device* device,
+    uint32_t& param_count,
+    reshade::api::pipeline_layout_param*& params) {
+  if (use_selective_pipeline_injection && device->get_api() == reshade::api::device_api::d3d12) return false;
+  return BuildPipelineLayoutInjection(device, &param_count, &params, false);
+}
+
+static void OnConfigureSelectiveReplacement(
+    utils::shader::PipelineShaderDetails* details,
+    std::span<const utils::pipeline::PipelineShaderHashEntry> shaders) {
+  if (details->device->get_api() != reshade::api::device_api::d3d12) return;
+  bool matched = false;
+  for (const auto& identity : shaders) {
+    custom_shaders.if_contains(identity.shader_hash, [&](const auto& entry) {
+      const auto& [hash, shader] = entry;
+      (void)hash;
+      matched |= !shader.code.empty() || shader.code_by_device.contains(reshade::api::device_api::d3d12);
+    });
+  }
+  if (!matched) return;
+  if (details->command_scoped) {
+    details->replacement_blocked = true;
+    reshade::log::message(reshade::log::level::error, "mods::shader selective injection: conflicting pipeline owners");
+    return;
+  }
+  details->command_scoped = true;
+  details->replacement_blocked = true;
+  auto* device_data = utils::data::Get<DeviceData>(details->device);
+  const bool valid_root_constants_mode = !use_root_signature_cbv
+                                         && device_data != nullptr
+                                         && device_data->injected_descriptor_params.empty();
+  const bool valid_root_cbv_mode = use_root_signature_cbv
+                                   && device_data != nullptr
+                                   && device_data->root_signature_buffer_range.buffer.handle != 0u
+                                   && device_data->injected_descriptor_params.size() == 1u
+                                   && device_data->injected_descriptor_params[0].type
+                                          == reshade::api::pipeline_layout_param_type::push_descriptors
+                                   && device_data->injected_descriptor_params[0].push_descriptors.type
+                                          == reshade::api::descriptor_type::constant_buffer
+                                   && device_data->injected_descriptor_params[0].push_descriptors.binding == 0u
+                                   && device_data->injected_descriptor_params[0].push_descriptors.count == 1u
+                                   && device_data->injected_descriptor_params[0].push_descriptors.dx_register_index
+                                          == static_cast<uint32_t>(expected_constant_buffer_index)
+                                   && device_data->injected_descriptor_params[0].push_descriptors.dx_register_space
+                                          == expected_constant_buffer_space;
+  if (device_data == nullptr || shader_injection_size == 0u || expected_constant_buffer_index < 0
+      || use_pipeline_layout_cloning || (!valid_root_constants_mode && !valid_root_cbv_mode)) {
+    reshade::log::message(
+        reshade::log::level::error,
+        "mods::shader selective injection requires explicit root constants or root CBV without extra ViewBindings or legacy layout cloning");
+    return;
+  }
+
+  const auto key = std::pair{details->device, details->layout.handle};
+  std::shared_ptr<SelectiveLayout> selected;
+  selective_layouts.if_contains(key, [&](const auto& entry) { selected = entry.second; });
+  if (selected == nullptr) {
+    auto candidate = std::make_shared<SelectiveLayout>();
+    candidate->device = details->device;
+    utils::pipeline_layout::PipelineLayoutData owned;
+    const bool found = utils::pipeline_layout::GetPipelineLayoutData(details->layout, [&](const auto* data) {
+      owned = *data;
+    });
+    // Rebase the owned copy before calling eligibility callbacks or the driver,
+    // neither of which may run while holding the shared metadata map lock.
+    for (size_t i = 0u; i < owned.params.size(); ++i) {
+      auto& param = owned.params[i];
+      switch (param.type) {
+        case reshade::api::pipeline_layout_param_type::descriptor_table:
+        case reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges:
+          param.descriptor_table.ranges = owned.ranges[i].data();
+          break;
+#if RESHADE_API_VERSION >= 20
+        case reshade::api::pipeline_layout_param_type::descriptor_table_with_flags:
+        case reshade::api::pipeline_layout_param_type::push_descriptors_with_ranges_and_flags: {
+          auto& ranges = owned.ranges_with_flags[i];
+          param.descriptor_table_with_flags.ranges = ranges.data();
+#else
+        case reshade::api::pipeline_layout_param_type::descriptor_table_with_static_samplers:
+        case reshade::api::pipeline_layout_param_type::push_descriptors_with_static_samplers: {
+          auto& ranges = owned.ranges_with_static_samplers[i];
+          param.descriptor_table_with_static_samplers.ranges = ranges.data();
+#endif
+          size_t offset = 0u;
+          for (auto& range : ranges) {
+            if (range.static_samplers == nullptr) continue;
+            range.static_samplers = owned.static_samplers[i].data() + offset;
+            offset += range.count;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    const auto params_before = owned.params;
+    auto count = static_cast<uint32_t>(owned.params.size());
+    auto* params = owned.params.data();
+    if (found && owned.injection_layout.handle == 0u
+        && BuildPipelineLayoutInjection(details->device, &count, &params, true)) {
+      const bool callback_mutated_params =
+          params_before.size() != owned.params.size()
+          || (!params_before.empty()
+              && std::memcmp(params_before.data(), owned.params.data(),
+                             params_before.size() * sizeof(reshade::api::pipeline_layout_param)) != 0);
+      for (uint32_t index = 0u; index < count; ++index) {
+        if (valid_root_cbv_mode) {
+          if (params[index].type == reshade::api::pipeline_layout_param_type::push_descriptors
+              && params[index].push_descriptors.type == reshade::api::descriptor_type::constant_buffer
+              && params[index].push_descriptors.count == 1u
+              && params[index].push_descriptors.binding == 0u
+              && params[index].push_descriptors.dx_register_index == static_cast<uint32_t>(expected_constant_buffer_index)
+              && params[index].push_descriptors.dx_register_space == expected_constant_buffer_space) {
+            candidate->injection_index = static_cast<int32_t>(index);
+          }
+        } else {
+          if (params[index].type == reshade::api::pipeline_layout_param_type::push_constants
+              && params[index].push_constants.dx_register_index == static_cast<uint32_t>(expected_constant_buffer_index)
+              && params[index].push_constants.dx_register_space == expected_constant_buffer_space) {
+            candidate->injection_index = static_cast<int32_t>(index);
+          }
+        }
+      }
+      if (candidate->injection_index >= 0) {
+        bool attempted_native_clone = false;
+        if (!callback_mutated_params) {
+          auto* native_device = reinterpret_cast<ID3D12Device*>(
+              static_cast<uintptr_t>(details->device->get_native()));
+          CapturedD3D12RootSignature captured;
+          const bool has_captured = native_device != nullptr
+                                    && captured_d3d12_root_signatures.if_contains(
+                                        {native_device, details->layout.handle},
+                                        [&](const auto& entry) { captured = entry.second; });
+          const HMODULE d3d12_module = (has_captured && !captured.blob.empty()) ? GetModuleHandleW(L"d3d12.dll") : nullptr;
+          const auto create_deserializer = d3d12_module != nullptr
+                                               ? reinterpret_cast<PFN_D3D12_CREATE_VERSIONED_ROOT_SIGNATURE_DESERIALIZER>(
+                                                     GetProcAddress(d3d12_module, "D3D12CreateVersionedRootSignatureDeserializer"))
+                                               : nullptr;
+          const auto serialize_versioned = d3d12_module != nullptr
+                                               ? reinterpret_cast<PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE>(
+                                                     GetProcAddress(d3d12_module, "D3D12SerializeVersionedRootSignature"))
+                                               : nullptr;
+          ID3D12VersionedRootSignatureDeserializer* deserializer = nullptr;
+          if (create_deserializer != nullptr && serialize_versioned != nullptr
+              && SUCCEEDED(create_deserializer(captured.blob.data(), captured.blob.size(), IID_PPV_ARGS(&deserializer)))
+              && deserializer != nullptr) {
+            const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* unconverted = deserializer->GetUnconvertedRootSignatureDesc();
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC cloned_desc = {};
+            std::vector<D3D12_ROOT_PARAMETER> params_1_0;
+            std::vector<D3D12_ROOT_PARAMETER1> params_1_1;
+            int32_t appended_index = -1;
+
+            const auto make_param_1_1 = [&]() {
+              D3D12_ROOT_PARAMETER1 injected = {};
+              if (valid_root_cbv_mode) {
+                injected.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                injected.Descriptor.ShaderRegister = static_cast<UINT>(expected_constant_buffer_index);
+                injected.Descriptor.RegisterSpace = expected_constant_buffer_space;
+                injected.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
+              } else {
+                injected.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                injected.Constants.ShaderRegister = static_cast<UINT>(expected_constant_buffer_index);
+                injected.Constants.RegisterSpace = expected_constant_buffer_space;
+                injected.Constants.Num32BitValues = static_cast<UINT>(shader_injection_size);
+              }
+              injected.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+              return injected;
+            };
+
+            if (unconverted != nullptr && unconverted->Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
+              const auto& src = unconverted->Desc_1_0;
+              appended_index = static_cast<int32_t>(src.NumParameters);
+              params_1_0.assign(src.pParameters, src.pParameters + src.NumParameters);
+              D3D12_ROOT_PARAMETER injected = {};
+              if (valid_root_cbv_mode) {
+                injected.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                injected.Descriptor.ShaderRegister = static_cast<UINT>(expected_constant_buffer_index);
+                injected.Descriptor.RegisterSpace = expected_constant_buffer_space;
+              } else {
+                injected.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                injected.Constants.ShaderRegister = static_cast<UINT>(expected_constant_buffer_index);
+                injected.Constants.RegisterSpace = expected_constant_buffer_space;
+                injected.Constants.Num32BitValues = static_cast<UINT>(shader_injection_size);
+              }
+              injected.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+              params_1_0.push_back(injected);
+
+              cloned_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+              cloned_desc.Desc_1_0.NumParameters = static_cast<UINT>(params_1_0.size());
+              cloned_desc.Desc_1_0.pParameters = params_1_0.data();
+              cloned_desc.Desc_1_0.NumStaticSamplers = src.NumStaticSamplers;
+              cloned_desc.Desc_1_0.pStaticSamplers = src.pStaticSamplers;
+              cloned_desc.Desc_1_0.Flags = src.Flags;
+            } else if (unconverted != nullptr && unconverted->Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
+              const auto& src = unconverted->Desc_1_1;
+              appended_index = static_cast<int32_t>(src.NumParameters);
+              params_1_1.assign(src.pParameters, src.pParameters + src.NumParameters);
+              params_1_1.push_back(make_param_1_1());
+
+              cloned_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+              cloned_desc.Desc_1_1.NumParameters = static_cast<UINT>(params_1_1.size());
+              cloned_desc.Desc_1_1.pParameters = params_1_1.data();
+              cloned_desc.Desc_1_1.NumStaticSamplers = src.NumStaticSamplers;
+              cloned_desc.Desc_1_1.pStaticSamplers = src.pStaticSamplers;
+              cloned_desc.Desc_1_1.Flags = src.Flags;
+            } else if constexpr (requires(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& d) { d.Desc_1_2; }) {
+              if (unconverted != nullptr && unconverted->Version == D3D_ROOT_SIGNATURE_VERSION_1_2) {
+                const auto& src = unconverted->Desc_1_2;
+                appended_index = static_cast<int32_t>(src.NumParameters);
+                params_1_1.assign(src.pParameters, src.pParameters + src.NumParameters);
+                params_1_1.push_back(make_param_1_1());
+
+                cloned_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_2;
+                cloned_desc.Desc_1_2.NumParameters = static_cast<UINT>(params_1_1.size());
+                cloned_desc.Desc_1_2.pParameters = params_1_1.data();
+                cloned_desc.Desc_1_2.NumStaticSamplers = src.NumStaticSamplers;
+                cloned_desc.Desc_1_2.pStaticSamplers = src.pStaticSamplers;
+                cloned_desc.Desc_1_2.Flags = src.Flags;
+              }
+            }
+
+            if (appended_index >= 0) {
+              attempted_native_clone = true;
+              ID3DBlob* serialized = nullptr;
+              ID3DBlob* error_blob = nullptr;
+              const HRESULT serialize_hr = serialize_versioned(&cloned_desc, &serialized, &error_blob);
+              if (error_blob != nullptr) {
+                if (FAILED(serialize_hr)) {
+                  utils::log::w("mods::shader selective native root signature serialize failed: ",
+                                static_cast<const char*>(error_blob->GetBufferPointer()));
+                }
+                error_blob->Release();
+              }
+              if (SUCCEEDED(serialize_hr) && serialized != nullptr) {
+                ID3D12RootSignature* cloned_root_signature = nullptr;
+                in_selective_root_signature_create = true;
+                const HRESULT create_hr = native_device->CreateRootSignature(
+                    captured.node_mask,
+                    serialized->GetBufferPointer(),
+                    serialized->GetBufferSize(),
+                    IID_PPV_ARGS(&cloned_root_signature));
+                in_selective_root_signature_create = false;
+                if (SUCCEEDED(create_hr) && cloned_root_signature != nullptr) {
+                  candidate->layout = {reinterpret_cast<uintptr_t>(cloned_root_signature)};
+                  candidate->injection_index = appended_index;
+                  candidate->native_owned = true;
+                }
+              }
+              if (serialized != nullptr) {
+                serialized->Release();
+              }
+            }
+            deserializer->Release();
+          }
+        }
+        if (!attempted_native_clone) {
+          details->device->create_pipeline_layout(count, params, &candidate->layout);
+        }
+      }
+      created_params.pop_back();
+      created_descriptor_ranges.pop_back();
+    }
+    if (candidate->layout.handle == 0u) {
+      utils::log::w("mods::shader selective injection rejected layout ", utils::log::AsPtr(details->layout.handle),
+                    " (eligibility, register collision, root budget, or creation failure); retaining original PSO");
+    }
+    selective_layouts.lazy_emplace_l(
+        key,
+        [&](auto& entry) { selected = entry.second; },
+        [&](const auto& ctor) {
+          ctor(key, candidate);
+          selected = candidate;
+        });
+  }
+  if (selected->layout.handle == 0u) return;
+  selective_pipeline_layouts.insert_or_assign(details->pipeline.handle, selected);
+  details->replacement_layout = selected->layout;
+  details->injection_layout = selected->layout;
+  details->injection_index = selected->injection_index;
+  details->injection_register_index = expected_constant_buffer_index;
+  details->injection_constant_buffer_offset = 0;
+  if (valid_root_cbv_mode) {
+    details->descriptor_push_locations.insert_or_assign(
+        {
+            reshade::api::descriptor_type::constant_buffer,
+            static_cast<uint32_t>(expected_constant_buffer_index),
+            expected_constant_buffer_space,
+        },
+        utils::pipeline_layout::DescriptorPushLocation{
+            static_cast<uint32_t>(selected->injection_index),
+            0u,
+        });
+  }
+  details->replacement_blocked = false;
+}
+
+static void OnDestroySelectivePipeline(const utils::pipeline::PipelineInfo& info) {
+  std::shared_ptr<SelectiveLayout> retired;
+  selective_pipeline_layouts.erase_if(info.pipeline.handle, [&](auto& entry) {
+    retired = std::move(entry.second);
+    return true;
+  });
+  RetireSelectiveLayout(std::move(retired));
+}
+
 // AfterCreateRootSignature
 static void OnInitPipelineLayout(
     reshade::api::device* device,
     const uint32_t param_count,
     const reshade::api::pipeline_layout_param* params,
     reshade::api::pipeline_layout layout) {
+  if (use_selective_pipeline_injection && device->get_api() == reshade::api::device_api::d3d12) return;
   assert(layout.handle != 0u);
   const auto original_layout = layout;
   if (on_init_pipeline_layout != nullptr) {
@@ -1806,6 +2409,18 @@ static void OnDestroyPipelineLayout(
     reshade::api::device* device,
     reshade::api::pipeline_layout layout) {
   assert(layout.handle != 0u);
+  if (use_selective_pipeline_injection && device->get_api() == reshade::api::device_api::d3d12) {
+    std::shared_ptr<SelectiveLayout> retired;
+    selective_layouts.erase_if({device, layout.handle}, [&](auto& entry) {
+      retired = std::move(entry.second);
+      return true;
+    });
+    RetireSelectiveLayout(std::move(retired));
+    if (auto* native_device = reinterpret_cast<ID3D12Device*>(static_cast<uintptr_t>(device->get_native()));
+        native_device != nullptr) {
+      captured_d3d12_root_signatures.erase({native_device, layout.handle});
+    }
+  }
 
   bool changed = false;
 
@@ -1924,6 +2539,8 @@ struct ConstantBufferRestore {
 struct PostCommandData {
   const std::function<void(reshade::api::command_list*)>* on_drawn = nullptr;
   std::vector<ConstantBufferRestore> constant_buffer_bindings;
+  std::optional<utils::state::D3D12RootSnapshot> root_snapshot;
+  uint32_t profile_shader_hash = 0u;
 };
 
 static thread_local std::deque<PostCommandData> pending_post_command_data;
@@ -1935,6 +2552,8 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
     bool bypass_draw = false;
     const std::function<void(reshade::api::command_list*)>* on_drawn = nullptr;
     std::vector<ConstantBufferRestore> constant_buffer_bindings;
+    std::optional<utils::state::D3D12RootSnapshot> root_snapshot;
+    uint32_t profile_shader_hash = 0u;
   };
 
   assert(context.matched_shader_stage.has_value() && context.matched_shader_hash != 0u && context.matched_stage_state.has_value());
@@ -1975,8 +2594,52 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
     }
     if (state.pipeline_details == nullptr) return response;
 
+    if (state.pipeline_details->command_scoped) {
+      if (state.pipeline_details->replacement_blocked) return response;
+      // ReShade cannot replay D3D12 ExecuteIndirect with its signature/count buffer.
+      // Mesh commands remain native until their state/replay contract is tested.
+      if constexpr (std::is_same_v<typename Context::ArgumentType, utils::command_action::IndirectArguments>
+                    || std::is_same_v<typename Context::ArgumentType, utils::command_action::DispatchMeshArguments>) {
+        static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!warned.test_and_set(std::memory_order_relaxed)) {
+          utils::log::w("mods::shader selective injection: keeping unsupported indirect/mesh command native, shader=",
+                        utils::log::AsPtr(context.matched_shader_hash));
+        }
+        return response;
+      }
+    }
+
     const uint32_t shader_hash = context.matched_shader_hash;
     const CustomShader* custom_shader_info = &custom_shader;
+
+    const bool profile_selective = state.pipeline_details->command_scoped
+                                   && profile_selective_pipeline_injection.load(std::memory_order_relaxed);
+    LARGE_INTEGER profile_prepare_begin = {};
+    if (profile_selective) {
+      QueryPerformanceCounter(&profile_prepare_begin);
+    }
+    const auto finish_selective_profile = [&]() {
+      if (!profile_selective) return;
+      LARGE_INTEGER profile_prepare_end = {};
+      QueryPerformanceCounter(&profile_prepare_end);
+      const bool applied = response.root_snapshot.has_value();
+      if (applied) {
+        response.profile_shader_hash = shader_hash;
+      }
+      const std::unique_lock lock(selective_profile_mutex);
+      auto& sample = selective_profile_windows[context.cmd_list->get_device()].Entry(shader_hash);
+      ++sample.attempts;
+      if (applied) {
+        ++sample.applied;
+      }
+      sample.prepare_ticks += static_cast<uint64_t>(profile_prepare_end.QuadPart - profile_prepare_begin.QuadPart);
+    };
+    const auto abort_selective_root_switch = [&]() {
+      if (!response.root_snapshot.has_value()) return;
+      response.root_snapshot->Apply(response.root_snapshot->original_layout);
+      response.root_snapshot->RestorePipeline();
+      response.root_snapshot.reset();
+    };
 
 #ifdef DEBUG_LEVEL_1
     std::stringstream s;
@@ -1997,6 +2660,7 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
         reshade::log::message(reshade::log::level::debug, s.str().c_str());
 #endif
         response.bypass_draw = true;
+        finish_selective_profile();
         return response;
       }
     }
@@ -2017,6 +2681,7 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
         reshade::log::message(reshade::log::level::debug, s.str().c_str());
 #endif
         // state.replacement_pipeline = {0u};
+        finish_selective_profile();
         return response;
       }
     }
@@ -2039,6 +2704,27 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
       });
     }
 
+    if (state.pipeline_details->command_scoped) {
+      if (custom_pipeline.handle != 0u
+          || !replacement_ready
+          || resolved_replacement.handle == 0u
+          || !utils::bitwise::HasFlag(resolved_stages, state.stage)
+          || !should_inject
+          || state.pipeline_details->injection_layout.handle == 0u
+          || state.pipeline_details->injection_index < 0) {
+        finish_selective_profile();
+        return response;
+      }
+      utils::state::D3D12RootSnapshot snapshot;
+      if (!utils::state::CaptureD3D12RootSnapshot(
+              context.cmd_list, pipeline_layout, state.pipeline, is_dispatch, &snapshot)) {
+        finish_selective_profile();
+        return response;
+      }
+      snapshot.Apply(state.pipeline_details->injection_layout);
+      response.root_snapshot = snapshot;
+    }
+
     // Perform Push
     const bool use_d3d12_root_cbv_injection = use_root_signature_cbv
                                                && context.cmd_list->get_device()->get_api() == reshade::api::device_api::d3d12;
@@ -2056,11 +2742,15 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
           reshade::log::message(reshade::log::level::warning, s.str().c_str());
         });
 #endif
+        abort_selective_root_switch();
+        finish_selective_profile();
         return response;
       }
 
       auto visibility = reshade::api::shader_stage::all;
-      if (!use_pipeline_layout_cloning) {
+      if (state.pipeline_details->command_scoped) {
+        visibility = (is_dispatch ? reshade::api::shader_stage::compute : reshade::api::shader_stage::all_graphics);
+      } else if (!use_pipeline_layout_cloning) {
         visibility = state.pipeline_details->injection_visibility;
       }
       const uint32_t injection_offset = constant_buffer_offset != 0
@@ -2103,6 +2793,12 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
           applied_replacement = true;
         }
       }
+    }
+
+    if (state.pipeline_details->command_scoped && !applied_replacement && response.root_snapshot.has_value()) {
+      abort_selective_root_switch();
+      finish_selective_profile();
+      return response;
     }
 
     if (!custom_shader_info->views.empty()) {
@@ -2218,6 +2914,8 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
         }
 
         if (has_missing_view) {
+          abort_selective_root_switch();
+          finish_selective_profile();
           return response;
         }
 
@@ -2289,6 +2987,8 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
                 s << ")";
                 reshade::log::message(reshade::log::level::warning, s.str().c_str());
 #endif
+                abort_selective_root_switch();
+                finish_selective_profile();
                 return response;
               }
             }
@@ -2343,6 +3043,7 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
       }
     }
 
+    finish_selective_profile();
     return response;
   };
 
@@ -2378,14 +3079,33 @@ inline constexpr auto OnCommandAction = []<typename T, typename Context>(
            it != post_data->constant_buffer_bindings.rend(); ++it) {
         it->snapshot.RestoreConstantBufferBindings(it->slot, context.IsDispatch());
       }
+      if (post_data->root_snapshot.has_value()) {
+        const bool profile_restore = post_data->profile_shader_hash != 0u;
+        LARGE_INTEGER restore_begin = {};
+        if (profile_restore) {
+          QueryPerformanceCounter(&restore_begin);
+        }
+        post_data->root_snapshot->Apply(post_data->root_snapshot->original_layout);
+        post_data->root_snapshot->RestorePipeline();
+        if (profile_restore) {
+          LARGE_INTEGER restore_end = {};
+          QueryPerformanceCounter(&restore_end);
+          const std::unique_lock lock(selective_profile_mutex);
+          auto& sample = selective_profile_windows[context.cmd_list->get_device()].Entry(post_data->profile_shader_hash);
+          ++sample.restores;
+          sample.restore_ticks += static_cast<uint64_t>(restore_end.QuadPart - restore_begin.QuadPart);
+        }
+      }
       pending_post_command_data.pop_back();
     }
   };
 
-  if (response.on_drawn != nullptr || !response.constant_buffer_bindings.empty()) {
+  if (response.on_drawn != nullptr || !response.constant_buffer_bindings.empty() || response.root_snapshot.has_value()) {
     pending_post_command_data.push_back({
         .on_drawn = response.on_drawn,
         .constant_buffer_bindings = std::move(response.constant_buffer_bindings),
+        .root_snapshot = std::move(response.root_snapshot),
+        .profile_shader_hash = response.profile_shader_hash,
     });
     result.replay = true;
     if (response.on_drawn != nullptr) {
@@ -2405,6 +3125,9 @@ inline void OnPresent(
     const reshade::api::rect* /*dest_rect*/,
     uint32_t /*dirty_rect_count*/,
     const reshade::api::rect* /*dirty_rects*/) {
+  if (use_selective_pipeline_injection) {
+    CollectSelectiveLayouts(swapchain->get_device());
+  }
   auto* data = renodx::utils::data::Get<DeviceData>(swapchain->get_device());
   if (data == nullptr) return;
 
@@ -2472,6 +3195,11 @@ static bool attached = false;
 template <typename T = float*, std::ranges::range CustomShaderList>
   requires std::convertible_to<std::ranges::range_value_t<CustomShaderList>, CustomShader>
 static void Use(DWORD fdw_reason, const CustomShaderList& new_custom_shaders, T* new_injections = nullptr) {
+  if (fdw_reason == DLL_PROCESS_DETACH && attached && use_selective_pipeline_injection) {
+    utils::shader::UnregisterConfigureReplacementCallback(OnConfigureSelectiveReplacement);
+    utils::pipeline::UnregisterOnDestroyCallback(OnDestroySelectivePipeline);
+    UninstallAllSelectiveD3D12RootSignatureHooks();
+  }
   if (fdw_reason == DLL_PROCESS_ATTACH) {
     using_custom_replace = false;
     using_custom_inject = false;
@@ -2484,6 +3212,11 @@ static void Use(DWORD fdw_reason, const CustomShaderList& new_custom_shaders, T*
     renodx::utils::shader::use_replace_on_bind = !(using_custom_replace || using_custom_inject);
     renodx::utils::state::use_pipeline_tracking = true;
     renodx::utils::state::use_snapshot |= revert_constant_buffer_ranges;
+    if (use_selective_pipeline_injection) {
+      renodx::utils::state::use_push_constants = true;
+      renodx::utils::state::use_push_descriptors = true;
+      renodx::utils::state::use_descriptor_tables = true;
+    }
     renodx::utils::state::Use(fdw_reason);
   }
 
@@ -2515,12 +3248,17 @@ static void Use(DWORD fdw_reason, const CustomShaderList& new_custom_shaders, T*
 
       custom_shaders.rehash(custom_shaders.size());
 
-      if (using_counted_shaders || push_injections_on_present || use_root_signature_cbv) {
+      if (use_selective_pipeline_injection) {
+        utils::shader::RegisterConfigureReplacementCallback(OnConfigureSelectiveReplacement);
+        utils::pipeline::RegisterOnDestroyCallback(OnDestroySelectivePipeline);
+      }
+
+      if (using_counted_shaders || push_injections_on_present || use_root_signature_cbv || use_selective_pipeline_injection) {
         reshade::register_event<reshade::addon_event::present>(OnPresent);
       }
 
       if (!manual_shader_scheduling) {
-        if (force_pipeline_cloning || use_pipeline_layout_cloning) {
+        if (force_pipeline_cloning || use_pipeline_layout_cloning || use_selective_pipeline_injection) {
           for (const auto& [hash, shader] : (custom_shaders)) {
             for (const auto& [device, code] : shader.code_by_device) {
               renodx::utils::shader::UpdateReplacements({{hash, code}}, false, true, {device});
