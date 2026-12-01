@@ -7,7 +7,18 @@
 #define DEBUG_LEVEL_0
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <filesystem>
+#include <format>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
 
 #include <deps/imgui/imgui.h>
 #include <embed/shaders.h>
@@ -17,6 +28,7 @@
 #include "../../mods/swapchain.hpp"
 #include "../../utils/date.hpp"
 #include "../../utils/path.hpp"
+#include "../../utils/pipeline.hpp"
 #include "../../utils/platform.hpp"
 #include "../../utils/random.hpp"
 #include "../../utils/settings.hpp"
@@ -24,6 +36,8 @@
 #include "../../utils/shader_dump.hpp"
 #include "../../utils/state.hpp"
 #include "../../utils/swapchain.hpp"
+#include "./baked/compiler.hpp"
+#include "./baked/runtime.hpp"
 #include "./shared.h"
 
 namespace {
@@ -38,6 +52,49 @@ float current_settings_mode = 0;
 float developer_mode_enabled = 0.f;
 float vanilla_tone_map_mode = 0.f;
 std::optional<float> detected_peak_nits;
+
+constexpr const char* OPTIMIZED_MODE_CONFIG_KEY = "OptimizedMode";
+constexpr std::array<uint32_t, 4> NOOP_GRAIN_SHADER_HASHES = {
+    0x38CFC62Bu,
+    0x3E1BB6C2u,
+    0x47AF6A1Au,
+    0x50EA7901u,
+};
+
+struct MatchedShaderState {
+  std::shared_mutex mutex;
+  std::unordered_set<uint32_t> hashes;
+};
+
+struct OptimizeUiState {
+  std::shared_mutex mutex;
+  bool running = false;
+  bool has_result = false;
+  bool success = false;
+  bool fell_back_vanilla_grain = false;
+  size_t completed = 0u;
+  size_t total = 0u;
+  std::string current_label;
+  std::string status_message;
+};
+
+struct ModifiedSettingSummary {
+  std::string label;
+  std::string value;
+  std::string default_value;
+};
+
+MatchedShaderState matched_shader_state;
+std::atomic<int> active_device_api = static_cast<int>(reshade::api::device_api::d3d12);
+OptimizeUiState optimize_ui;
+bool optimized_mode_active = false;
+bool optimized_swapchain_active = false;
+bool optimized_exit_requested = false;
+bool stale_optimized_notice = false;
+std::optional<renodx::games::ue_extended::baked::BakedManifest> active_optimized_manifest;
+std::vector<uint8_t> optimized_swapchain_proxy_ps;
+std::vector<ModifiedSettingSummary> optimized_modified_settings;
+std::string optimized_overlay_notice;
 
 // start keybind code
 
@@ -764,6 +821,167 @@ renodx::utils::settings::Settings info_settings = {
         .is_visible = []() { return current_settings_mode >= 0.f; },
     },
 
+    new renodx::utils::settings::Setting{
+        .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
+        .label = "Save & Optimize",
+        .section = "Options",
+        .on_draw = []() -> bool {
+          bool is_running = false;
+          bool has_result = false;
+          bool succeeded = false;
+          bool fell_back_grain = false;
+          size_t completed = 0u;
+          size_t total = 0u;
+          std::string label;
+          std::string status;
+          {
+            const std::shared_lock lock(optimize_ui.mutex);
+            is_running = optimize_ui.running;
+            has_result = optimize_ui.has_result;
+            succeeded = optimize_ui.success;
+            fell_back_grain = optimize_ui.fell_back_vanilla_grain;
+            completed = optimize_ui.completed;
+            total = optimize_ui.total;
+            label = optimize_ui.current_label;
+            status = optimize_ui.status_message;
+          }
+
+          size_t matched_count = 0u;
+          {
+            const std::shared_lock lock(matched_shader_state.mutex);
+            matched_count = matched_shader_state.hashes.size();
+          }
+
+          const bool vanilla_passthrough =
+              (shader_injection.processing_path == 0.f
+               && shader_injection.tone_map_type == 0.f
+               && vanilla_tone_map_mode != 0.f);
+          const bool grain_enabled =
+              (shader_injection.custom_grain_type != 0.f
+               && shader_injection.custom_grain_strength != 0.f);
+
+          ImGui::BeginDisabled(is_running || vanilla_passthrough);
+          ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.45f, 0.28f, 1.f));
+          ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.56f, 0.35f, 1.f));
+          ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.13f, 0.38f, 0.23f, 1.f));
+          const bool clicked = ImGui::Button(is_running ? "Optimizing..." : "Save & Optimize");
+          ImGui::PopStyleColor(3);
+          ImGui::EndDisabled();
+
+          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (vanilla_passthrough) {
+              ImGui::SetTooltip("Unavailable while Vanilla Tone Map Mode is set to Vanilla.");
+            } else {
+              ImGui::SetTooltip(
+                  "Saves current settings and compiles optimized shaders for lower overhead.\n"
+                  "Activates Optimized Mode on next game restart.\n"
+                  "Matched game shaders so far: %zu.",
+                  matched_count);
+            }
+          }
+
+          if (clicked && !is_running && !vanilla_passthrough) {
+            renodx::utils::settings::SaveSettings();
+            renodx::utils::settings::SaveGlobalSettings();
+
+            ShaderInjectData snapshot_config = shader_injection;
+            const auto snapshot_api = static_cast<reshade::api::device_api>(
+                active_device_api.load(std::memory_order_relaxed));
+            std::vector<uint32_t> snapshot_hashes;
+            {
+              const std::shared_lock lock(matched_shader_state.mutex);
+              snapshot_hashes.assign(matched_shader_state.hashes.begin(), matched_shader_state.hashes.end());
+            }
+            const auto output_dir = renodx::games::ue_extended::baked::GetOptimizedDirectory();
+
+            {
+              const std::unique_lock lock(optimize_ui.mutex);
+              optimize_ui.running = true;
+              optimize_ui.has_result = false;
+              optimize_ui.success = false;
+              optimize_ui.fell_back_vanilla_grain = false;
+              optimize_ui.completed = 0u;
+              optimize_ui.total = snapshot_hashes.size() + (snapshot_config.processing_path != 0.f ? 1u : 0u);
+              optimize_ui.current_label = "Preparing...";
+              optimize_ui.status_message.clear();
+            }
+
+            std::thread([output_dir, snapshot_config, snapshot_api, snapshot_hashes = std::move(snapshot_hashes)]() {
+              const auto summary = renodx::games::ue_extended::baked::BuildOptimizedShaders(
+                  output_dir,
+                  snapshot_config,
+                  snapshot_api,
+                  snapshot_hashes,
+                  [](size_t done, size_t count, std::string_view current) {
+                    const std::unique_lock lock(optimize_ui.mutex);
+                    optimize_ui.completed = done;
+                    optimize_ui.total = count;
+                    optimize_ui.current_label = std::string(current);
+                  });
+
+              if (summary.success) {
+                reshade::set_config_value(
+                    nullptr,
+                    renodx::utils::settings::global_name.c_str(),
+                    OPTIMIZED_MODE_CONFIG_KEY,
+                    1);
+                stale_optimized_notice = false;
+              }
+
+              const std::unique_lock lock(optimize_ui.mutex);
+              optimize_ui.running = false;
+              optimize_ui.has_result = true;
+              optimize_ui.success = summary.success;
+              optimize_ui.fell_back_vanilla_grain = summary.fell_back_vanilla_grain;
+              if (summary.success) {
+                if (summary.compiled_shaders == 0u && !summary.compiled_swapchain_proxy) {
+                  optimize_ui.status_message =
+                      "Saved optimized config (no matched shaders yet; shaders will compile on demand). "
+                      "Restart the game to activate Optimized Mode.";
+                } else {
+                  optimize_ui.status_message = std::format(
+                      "Compiled {} shader(s){}. Restart the game to activate Optimized Mode.",
+                      summary.compiled_shaders,
+                      summary.compiled_swapchain_proxy ? " + swapchain proxy" : "");
+                }
+              } else {
+                optimize_ui.status_message = "Optimization failed: " + summary.error_message;
+              }
+            }).detach();
+          }
+
+          if (stale_optimized_notice && !is_running && !has_result) {
+            ImGui::TextColored(
+                ImVec4(1.f, 0.8f, 0.25f, 1.f),
+                "Optimized cache was from an older build; click Save & Optimize to refresh.");
+          }
+          if (grain_enabled && !is_running) {
+            ImGui::TextWrapped(
+                "Note: Perceptual film grain is not supported in Optimized Mode and will fall back to Vanilla grain.");
+          }
+          if (is_running) {
+            ImGui::TextColored(
+                ImVec4(0.45f, 0.85f, 1.f, 1.f),
+                "Compiling %zu/%zu (%s)...",
+                completed,
+                total,
+                label.c_str());
+          } else if (has_result) {
+            const ImVec4 color = (succeeded ? ImVec4(0.40f, 0.90f, 0.50f, 1.f) : ImVec4(1.f, 0.40f, 0.40f, 1.f));
+            ImGui::PushStyleColor(ImGuiCol_Text, color);
+            ImGui::TextWrapped("%s", status.c_str());
+            ImGui::PopStyleColor();
+            if (succeeded && fell_back_grain) {
+              ImGui::TextColored(
+                  ImVec4(1.f, 0.8f, 0.25f, 1.f),
+                  "Perceptual film grain fell back to Vanilla grain in Optimized Mode.");
+            }
+          }
+          return false;
+        },
+        .is_visible = []() { return current_settings_mode >= 0.f; },
+    },
+
     // start keybind code
     new renodx::utils::settings::Setting{
         .value_type = renodx::utils::settings::SettingValueType::CUSTOM,
@@ -974,6 +1192,9 @@ void OnOverlay(reshade::api::effect_runtime* /*runtime*/) {
 // end keybind code
 
 void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
+  if (swapchain != nullptr && swapchain->get_device() != nullptr) {
+    active_device_api.store(static_cast<int>(swapchain->get_device()->get_api()), std::memory_order_relaxed);
+  }
   if (fired_on_init_swapchain) return;
   auto peak = renodx::utils::swapchain::GetPeakNits(swapchain);
   if (!peak.has_value()) return;
@@ -982,6 +1203,94 @@ void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize) {
   if (peak_setting == nullptr) return;
   peak_setting->Write();
   fired_on_init_swapchain = true;
+}
+
+void OnTrackInitPipeline(
+    renodx::utils::pipeline::PipelineInfo* info,
+    uint32_t /*subobject_count*/,
+    const reshade::api::pipeline_subobject* /*subobjects*/) {
+  if (info == nullptr) return;
+  if (info->device != nullptr) {
+    active_device_api.store(static_cast<int>(info->device->get_api()), std::memory_order_relaxed);
+  }
+  for (const auto& entry : info->shader_details) {
+    if (!custom_shaders.contains(entry.shader_hash)) continue;
+    const std::unique_lock lock(matched_shader_state.mutex);
+    matched_shader_state.hashes.insert(entry.shader_hash);
+  }
+}
+
+void OnOptimizedOverlay(reshade::api::effect_runtime* /*runtime*/) {
+  ImGui::TextColored(ImVec4(0.40f, 0.90f, 0.50f, 1.f), "Optimized Mode Active");
+  ImGui::Separator();
+
+  if (active_optimized_manifest.has_value()) {
+    const auto& manifest = *active_optimized_manifest;
+    const auto& config = manifest.config;
+    ImGui::Text("Upgrade Path: %s", config.processing_path == 0.f ? "Fix Native HDR" : "SDR to HDR");
+    ImGui::Text("Peak: %.0f nits | Game: %.0f nits | UI: %.0f nits",
+                config.peak_white_nits, config.diffuse_white_nits, config.graphics_white_nits);
+    if (manifest.fell_back_vanilla_grain) {
+      ImGui::TextColored(ImVec4(1.f, 0.8f, 0.25f, 1.f), "Film Grain: Vanilla (Perceptual disabled in Optimized Mode)");
+    }
+
+    ImGui::Separator();
+    if (optimized_modified_settings.empty()) {
+      ImGui::TextDisabled("All settings at defaults.");
+    } else {
+      ImGui::TextUnformatted("Modified Settings:");
+      for (const auto& entry : optimized_modified_settings) {
+        ImGui::BulletText("%s: %s", entry.label.c_str(), entry.value.c_str());
+        ImGui::SameLine();
+        ImGui::TextDisabled("(default: %s)", entry.default_value.c_str());
+      }
+    }
+  }
+
+  size_t loaded_shaders = 0u;
+  {
+    const std::shared_lock lock(renodx::games::ue_extended::baked::replacements_mutex);
+    loaded_shaders = renodx::games::ue_extended::baked::replacements.size();
+  }
+  const size_t replaced_pipelines =
+      renodx::games::ue_extended::baked::replaced_pipeline_count.load(std::memory_order_relaxed);
+  const size_t on_demand_compiled =
+      renodx::games::ue_extended::baked::on_demand_compiled_count.load(std::memory_order_relaxed);
+
+  ImGui::Separator();
+  ImGui::Text("Optimized Shaders Loaded: %zu | Active Pipelines: %zu", loaded_shaders, replaced_pipelines);
+  if (on_demand_compiled > 0u) {
+    ImGui::Text("Compiled On Demand: %zu", on_demand_compiled);
+  }
+
+  ImGui::Separator();
+  if (ImGui::Button("Return to Configuration Mode")) {
+    reshade::set_config_value(
+        nullptr,
+        renodx::utils::settings::global_name.c_str(),
+        OPTIMIZED_MODE_CONFIG_KEY,
+        0);
+    optimized_exit_requested = true;
+    optimized_overlay_notice = "Configuration Mode enabled. Restart the game to edit settings.";
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Delete Cache & Reconfigure")) {
+    std::error_code ec;
+    std::filesystem::remove_all(renodx::games::ue_extended::baked::GetOptimizedDirectory(), ec);
+    reshade::set_config_value(
+        nullptr,
+        renodx::utils::settings::global_name.c_str(),
+        OPTIMIZED_MODE_CONFIG_KEY,
+        0);
+    optimized_exit_requested = true;
+    optimized_overlay_notice = "Optimized shader cache deleted. Restart the game to reconfigure.";
+  }
+
+  if (optimized_exit_requested && !optimized_overlay_notice.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, 0.85f, 0.30f, 1.f));
+    ImGui::TextWrapped("%s", optimized_overlay_notice.c_str());
+    ImGui::PopStyleColor();
+  }
 }
 
 // Per game resource upgrades, where we need custom paramaters -- the sliders (output size/ratio/all) don't work
@@ -2577,10 +2886,413 @@ extern "C" __declspec(dllexport) constexpr const char* NAME = "RenoDX";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = "RenoDX for Unreal Engine";
 
 BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    if (!reshade::register_addon(h_module)) return FALSE;
+    renodx::games::ue_extended::baked::SetAddonModule(h_module);
+
+    int optimized_mode_pref = 0;
+    int dump_shaders_pref = 0;
+    reshade::get_config_value(
+        nullptr,
+        renodx::utils::settings::global_name.c_str(),
+        OPTIMIZED_MODE_CONFIG_KEY,
+        optimized_mode_pref);
+    reshade::get_config_value(
+        nullptr,
+        renodx::utils::settings::global_name.c_str(),
+        "DumpLUTShaders",
+        dump_shaders_pref);
+
+    if (optimized_mode_pref != 0 && dump_shaders_pref == 0) {
+      const auto optimized_dir = renodx::games::ue_extended::baked::GetOptimizedDirectory();
+      const auto manifest = renodx::games::ue_extended::baked::LoadManifest(optimized_dir);
+      const auto expected_crc32 = renodx::games::ue_extended::baked::GetEmbeddedSourcesCrc32();
+
+      if (manifest.has_value() && expected_crc32.has_value() && manifest->sources_crc32 == *expected_crc32) {
+        const auto shaders_dir = optimized_dir / "shaders";
+        bool artifacts_ok = true;
+        std::unordered_map<uint32_t, std::vector<uint8_t>> loaded_replacements;
+        loaded_replacements.reserve(manifest->shader_hashes.size());
+        for (const uint32_t hash : manifest->shader_hashes) {
+          const auto cso_path = shaders_dir / std::format("0x{:08X}.cso", hash);
+          auto bytecode = renodx::utils::path::ReadBinaryFile(cso_path);
+          if (bytecode.empty()) {
+            artifacts_ok = false;
+            break;
+          }
+          loaded_replacements.emplace(hash, std::move(bytecode));
+        }
+
+        const bool need_swapchain_proxy = (manifest->config.processing_path != 0.f);
+        std::vector<uint8_t> loaded_proxy_ps;
+        if (artifacts_ok && need_swapchain_proxy) {
+          loaded_proxy_ps = renodx::utils::path::ReadBinaryFile(shaders_dir / "swap_chain_proxy_pixel_shader.cso");
+          if (loaded_proxy_ps.empty()) {
+            artifacts_ok = false;
+          }
+        }
+
+        if (artifacts_ok) {
+          const auto process_path = renodx::utils::platform::GetCurrentProcessPath();
+          const auto game_settings = FindGameSettings(process_path);
+
+          std::unordered_set<uint32_t> excluded_hashes(
+              NOOP_GRAIN_SHADER_HASHES.begin(), NOOP_GRAIN_SHADER_HASHES.end());
+          for (const auto& [name, entry] : GAME_SETTINGS) {
+            (void)name;
+            for (const uint32_t scoped_hash : entry.custom_shaders) {
+              if (game_settings == GAME_SETTINGS.end()
+                  || !game_settings->second.custom_shaders.contains(scoped_hash)) {
+                excluded_hashes.insert(scoped_hash);
+              }
+            }
+          }
+
+          {
+            const std::unique_lock lock(renodx::games::ue_extended::baked::replacements_mutex);
+            renodx::games::ue_extended::baked::replacements = std::move(loaded_replacements);
+          }
+          renodx::games::ue_extended::baked::known_hashes.clear();
+          renodx::games::ue_extended::baked::known_hashes.reserve(custom_shaders.size());
+          for (const auto& [hash, shader] : custom_shaders) {
+            (void)shader;
+            if (!excluded_hashes.contains(hash)) {
+              renodx::games::ue_extended::baked::known_hashes.insert(hash);
+            }
+          }
+
+          active_optimized_manifest = *manifest;
+
+          {
+            optimized_modified_settings.clear();
+            int selected_profile = 1;
+            reshade::get_config_value(
+                nullptr, renodx::utils::settings::global_name.c_str(), "SelectedProfile", selected_profile);
+            if (selected_profile < 1 || selected_profile > 3) {
+              selected_profile = 1;
+            }
+            const std::string preset_section =
+                renodx::utils::settings::global_name + "-preset" + std::to_string(selected_profile);
+
+            const auto get_default_float = [&](const std::string& key, float fallback) -> float {
+              if (game_settings != GAME_SETTINGS.end()) {
+                const auto& defaults = game_settings->second.default_settings;
+                if (const auto it = defaults.find(key); it != defaults.end()) {
+                  return static_cast<float>(it->second);
+                }
+              }
+              return fallback;
+            };
+
+            const auto format_setting = [](const renodx::utils::settings::Setting* setting, float ui_val) -> std::string {
+              if (setting->key == "ToneMapPeakNits") {
+                return (std::fabs(ui_val - 47.f) < 0.5f ? "Auto" : std::format("{:.0f} nits", ui_val));
+              }
+              if (setting->key == "ToneMapGameNits" || setting->key == "ToneMapUINits") {
+                return std::format("{:.0f} nits", ui_val);
+              }
+              if ((setting->value_type == renodx::utils::settings::SettingValueType::INTEGER
+                   || setting->value_type == renodx::utils::settings::SettingValueType::BOOLEAN)
+                  && !setting->labels.empty()) {
+                const auto idx = static_cast<int>(std::lround(ui_val));
+                if (idx >= 0 && static_cast<size_t>(idx) < setting->labels.size()) {
+                  return setting->labels[static_cast<size_t>(idx)];
+                }
+              }
+              char buf[64] = "";
+              const char* fmt = (setting->format.empty() ? "%.0f" : setting->format.c_str());
+              std::snprintf(buf, sizeof(buf), fmt, ui_val);
+              return std::string(buf);
+            };
+
+            const auto& cfg = manifest->config;
+            const auto* inj_begin = reinterpret_cast<const uint8_t*>(&shader_injection);
+            const auto* inj_end = inj_begin + sizeof(ShaderInjectData);
+            const auto* cfg_begin = reinterpret_cast<const uint8_t*>(&cfg);
+
+            std::vector<const renodx::utils::settings::Setting*> inspect_settings;
+            inspect_settings.reserve(settings.size() + 4u);
+            for (const auto* s : settings) {
+              inspect_settings.push_back(s);
+            }
+            if (game_settings != GAME_SETTINGS.end()) {
+              for (const auto* s : game_settings->second.additional_settings) {
+                inspect_settings.push_back(s);
+              }
+            }
+
+            for (const auto* setting : inspect_settings) {
+              if (setting == nullptr || setting->key.empty() || setting->binding == nullptr) continue;
+              const auto* bind_ptr = reinterpret_cast<const uint8_t*>(setting->binding);
+              if (bind_ptr < inj_begin || bind_ptr + sizeof(float) > inj_end) continue;
+
+              // Skip settings that are inactive under the baked configuration.
+              if (cfg.processing_path != 0.f
+                  && (setting->key == "UIVisibility"
+                      || setting->key == "UIGammaCorrection"
+                      || setting->key == "FxGrainType"
+                      || setting->key == "FxGrainStrength"
+                      || setting->key == "FxSharpening")) {
+                continue;
+              }
+              if (cfg.tone_map_type == 0.f
+                  && (setting->key == "SafeLimitWhiteClip"
+                      || setting->key == "BlendFactor"
+                      || setting->key == "ToneMapScaling"
+                      || setting->key == "ToneMapHueCorrection"
+                      || setting->key == "ToneMapHueCorrectionPeak"
+                      || setting->key.starts_with("ColorGrade")
+                      || setting->key.starts_with("Fx"))) {
+                continue;
+              }
+              if (cfg.gamma_correction == 0.f && setting->key == "ToneMapGammaCorrectionWorkingSpace") continue;
+              if (cfg.custom_lut_scaling == 0.f && setting->key == "ColorGradeLUTScalingMethod") continue;
+              if (cfg.custom_grain_type == 0.f && setting->key == "FxGrainStrength") continue;
+
+              float baked_val = 0.f;
+              std::memcpy(&baked_val, cfg_begin + (bind_ptr - inj_begin), sizeof(float));
+              const float default_ui = get_default_float(setting->key, setting->default_value);
+
+              if (setting->key == "ToneMapPeakNits") {
+                float saved_ui = default_ui;
+                reshade::get_config_value(nullptr, preset_section.c_str(), setting->key.c_str(), saved_ui);
+                if (std::fabs(saved_ui - default_ui) > 0.5f) {
+                  optimized_modified_settings.push_back({
+                      .label = setting->label,
+                      .value = std::format("{:.0f} nits", baked_val),
+                      .default_value = format_setting(setting, default_ui),
+                  });
+                }
+                continue;
+              }
+
+              const float default_shader = (setting->parse != nullptr ? setting->parse(default_ui) : default_ui);
+              if (std::fabs(baked_val - default_shader) <= 1e-4f) continue;
+
+              float display_ui = baked_val;
+              if (setting->parse != nullptr) {
+                float saved_ui = default_ui;
+                if (reshade::get_config_value(nullptr, preset_section.c_str(), setting->key.c_str(), saved_ui)
+                    && std::fabs(setting->parse(saved_ui) - baked_val) <= 1e-4f) {
+                  display_ui = saved_ui;
+                } else {
+                  float lo = setting->min;
+                  float hi = setting->max;
+                  for (int iter = 0; iter < 28; ++iter) {
+                    const float mid = 0.5f * (lo + hi);
+                    if (setting->parse(mid) < baked_val) {
+                      lo = mid;
+                    } else {
+                      hi = mid;
+                    }
+                  }
+                  display_ui = 0.5f * (lo + hi);
+                }
+              }
+
+              optimized_modified_settings.push_back({
+                  .label = setting->label,
+                  .value = format_setting(setting, display_ui),
+                  .default_value = format_setting(setting, default_ui),
+              });
+            }
+
+            const auto check_global_enum = [&](const std::string& key,
+                                               const char* label,
+                                               int actual_val,
+                                               int fallback_default,
+                                               std::initializer_list<const char*> labels) {
+              const int default_val = static_cast<int>(std::lround(get_default_float(key, static_cast<float>(fallback_default))));
+              if (actual_val == default_val) return;
+              const auto label_at = [&](int idx) -> std::string {
+                if (idx >= 0 && static_cast<size_t>(idx) < labels.size()) {
+                  return *(labels.begin() + idx);
+                }
+                return std::to_string(idx);
+              };
+              optimized_modified_settings.push_back({
+                  .label = label,
+                  .value = label_at(actual_val),
+                  .default_value = label_at(default_val),
+              });
+            };
+
+            check_global_enum(
+                "Set_Path",
+                "Upgrade Path",
+                static_cast<int>(std::lround(cfg.processing_path)),
+                1,
+                {"Fix Native HDR", "SDR to HDR"});
+            if (need_swapchain_proxy) {
+              const auto read_global_int_for_summary = [&](const std::string& key, int fallback) -> int {
+                int val = static_cast<int>(std::lround(get_default_float(key, static_cast<float>(fallback))));
+                reshade::get_config_value(nullptr, renodx::utils::settings::global_name.c_str(), key.c_str(), val);
+                return val;
+              };
+              check_global_enum(
+                  "Upgrade_UseSCRGB",
+                  "Swap Chain Format",
+                  static_cast<int>(std::lround(cfg.processing_use_scrgb)),
+                  0,
+                  {"HDR10", "scRGB"});
+              check_global_enum(
+                  "Upgrade_CopyDestinations",
+                  "Upgrade Copy Destinations",
+                  read_global_int_for_summary("Upgrade_CopyDestinations", 0),
+                  0,
+                  {"Off", "On"});
+              check_global_enum(
+                  "Proxy_Revert_State",
+                  "Proxy Revert State",
+                  read_global_int_for_summary("Proxy_Revert_State", 0),
+                  0,
+                  {"Off", "On"});
+              for (const auto& [target_key, format] : UPGRADE_TARGETS) {
+                (void)format;
+                const std::string full_key = "Upgrade_" + target_key;
+                check_global_enum(
+                    full_key,
+                    target_key.c_str(),
+                    read_global_int_for_summary(full_key, 0),
+                    0,
+                    {"Off", "Output size", "Output ratio", "Any size"});
+              }
+              check_global_enum(
+                  "Upgrade_SwapChainCompatibility",
+                  "Swap Chain Compatibility Mode",
+                  read_global_int_for_summary("Upgrade_SwapChainCompatibility", 0),
+                  0,
+                  {"Off", "On"});
+              check_global_enum(
+                  "ForceBorderless",
+                  "Force Borderless",
+                  read_global_int_for_summary("ForceBorderless", 1),
+                  1,
+                  {"Disabled", "Enabled"});
+              check_global_enum(
+                  "PreventFullscreen",
+                  "Prevent Fullscreen",
+                  read_global_int_for_summary("PreventFullscreen", 1),
+                  1,
+                  {"Disabled", "Enabled"});
+            }
+          }
+
+          renodx::games::ue_extended::baked::on_missing_shader =
+              [optimized_dir](reshade::api::device* device, uint32_t shader_hash) -> std::optional<std::vector<uint8_t>> {
+            if (device == nullptr || !active_optimized_manifest.has_value()) return std::nullopt;
+            return renodx::games::ue_extended::baked::CompileShaderOnDemand(
+                optimized_dir, *active_optimized_manifest, device->get_api(), shader_hash);
+          };
+
+          renodx::games::ue_extended::baked::Use(DLL_PROCESS_ATTACH);
+
+          if (need_swapchain_proxy) {
+            const auto read_global_int = [&](const std::string& key, int fallback) -> int {
+              int default_val = fallback;
+              if (game_settings != GAME_SETTINGS.end()) {
+                const auto& defaults = game_settings->second.default_settings;
+                if (const auto it = defaults.find(key); it != defaults.end()) {
+                  default_val = static_cast<int>(it->second);
+                }
+              }
+              int value = default_val;
+              reshade::get_config_value(
+                  nullptr, renodx::utils::settings::global_name.c_str(), key.c_str(), value);
+              return value;
+            };
+
+            const int copy_destinations = read_global_int("Upgrade_CopyDestinations", 0);
+            if (read_global_int("Proxy_Revert_State", 0) != 0) {
+              renodx::mods::swapchain::swapchain_proxy_revert_state = true;
+            }
+            for (const auto& [key, format] : UPGRADE_TARGETS) {
+              const int value = read_global_int("Upgrade_" + key, 0);
+              if (value > 0) {
+                renodx::mods::swapchain::swap_chain_upgrade_targets.push_back({
+                    .old_format = format,
+                    .new_format = reshade::api::format::r16g16b16a16_float,
+                    .ignore_size = (value == static_cast<int>(UPGRADE_TYPE_ANY)),
+                    .use_resource_view_cloning = true,
+                    .aspect_ratio = static_cast<float>(
+                        (value == static_cast<int>(UPGRADE_TYPE_OUTPUT_RATIO))
+                            ? renodx::mods::swapchain::SwapChainUpgradeTarget::BACK_BUFFER
+                            : renodx::mods::swapchain::SwapChainUpgradeTarget::ANY),
+                    .usage_include = reshade::api::resource_usage::render_target
+                                     | (copy_destinations == 0
+                                            ? reshade::api::resource_usage::undefined
+                                            : reshade::api::resource_usage::copy_dest),
+                });
+              }
+            }
+            renodx::mods::swapchain::swapchain_proxy_compatibility_mode =
+                (read_global_int("Upgrade_SwapChainCompatibility", 0) != 0);
+            renodx::mods::swapchain::SetUseHDR10(manifest->config.processing_use_scrgb == 0.f);
+            if (read_global_int("ForceBorderless", 1) == 0) {
+              renodx::mods::swapchain::force_borderless = false;
+            }
+            renodx::mods::swapchain::prevent_full_screen = (read_global_int("PreventFullscreen", 1) == 1);
+
+            optimized_swapchain_proxy_ps = std::move(loaded_proxy_ps);
+            renodx::mods::swapchain::use_resource_cloning = true;
+            renodx::mods::swapchain::swap_chain_proxy_shaders = {
+                {
+                    manifest->device_api,
+                    {
+                        .vertex_shader = (manifest->device_api == reshade::api::device_api::d3d11
+                                              ? std::span<const uint8_t>(__swap_chain_proxy_vertex_shader_dx11)
+                                              : std::span<const uint8_t>(__swap_chain_proxy_vertex_shader_dx12)),
+                        .pixel_shader = optimized_swapchain_proxy_ps,
+                    },
+                },
+            };
+            renodx::mods::swapchain::swap_chain_upgrade_targets.push_back({
+                .old_format = reshade::api::format::r10g10b10a2_unorm,
+                .new_format = reshade::api::format::r16g16b16a16_float,
+                .dimensions = {.width = 32, .height = 32, .depth = 32},
+                .resource_tag = 1.f,
+            });
+            AddGamePatches();
+            renodx::mods::swapchain::Use<float>(DLL_PROCESS_ATTACH, nullptr);
+            optimized_swapchain_active = true;
+          }
+
+          reshade::register_overlay(NAME, OnOptimizedOverlay);
+          optimized_mode_active = true;
+          reshade::log::message(
+              reshade::log::level::info,
+              std::format(
+                  "UE Extended Optimized Mode active ({} baked shader(s), swapchain_proxy={}).",
+                  manifest->shader_hashes.size(),
+                  optimized_swapchain_active ? "on" : "off")
+                  .c_str());
+          return TRUE;
+        }
+      } else if (manifest.has_value()) {
+        stale_optimized_notice = true;
+        reshade::log::message(
+            reshade::log::level::info,
+            "UE Extended optimized shader manifest is from a different build; falling back to Configuration Mode.");
+      }
+    }
+  } else if (fdw_reason == DLL_PROCESS_DETACH) {
+    if (optimized_mode_active) {
+      reshade::unregister_overlay(NAME, OnOptimizedOverlay);
+      if (optimized_swapchain_active) {
+        renodx::mods::swapchain::Use<float>(DLL_PROCESS_DETACH, nullptr);
+        optimized_swapchain_active = false;
+      }
+      renodx::games::ue_extended::baked::Use(DLL_PROCESS_DETACH);
+      renodx::games::ue_extended::baked::on_missing_shader = nullptr;
+      optimized_modified_settings.clear();
+      optimized_mode_active = false;
+      reshade::unregister_addon(h_module);
+      return TRUE;
+    }
+  }
+
   switch (fdw_reason) {
     case DLL_PROCESS_ATTACH:
-      if (!reshade::register_addon(h_module)) return FALSE;
-
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       // start keybind code
       reshade::register_event<reshade::addon_event::reshade_overlay>(OnOverlay);
@@ -2603,6 +3315,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
         renodx::mods::shader::allow_multiple_push_constants = true;
         renodx::mods::shader::force_pipeline_cloning = true;
         renodx::mods::shader::use_root_signature_cbv = true;
+        renodx::mods::shader::use_selective_pipeline_injection = true;
 
         renodx::mods::swapchain::expected_constant_buffer_index = 13;
         renodx::mods::swapchain::expected_constant_buffer_space = 50;
@@ -2640,6 +3353,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
 
       break;
     case DLL_PROCESS_DETACH:
+      renodx::utils::pipeline::UnregisterOnInitCallback(OnTrackInitPipeline);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
       // start keybind code
       reshade::unregister_event<reshade::addon_event::reshade_overlay>(OnOverlay);
@@ -2716,6 +3430,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     }
   }
   renodx::mods::shader::Use(fdw_reason, custom_shaders, &shader_injection);
+  if (fdw_reason == DLL_PROCESS_ATTACH) {
+    renodx::utils::pipeline::RegisterOnInitCallback(OnTrackInitPipeline);
+  }
   //
   if (g_path != 0.f) {
     renodx::mods::swapchain::Use(fdw_reason, &shader_injection);

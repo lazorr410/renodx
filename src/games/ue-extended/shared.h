@@ -120,6 +120,9 @@ struct ShaderInjectData {
 
 #ifndef __cplusplus
 
+#ifdef RENODX_UE_BAKED_CONFIG
+#include "baked_config.hlsli"
+#else
 #if ((__SHADER_TARGET_MAJOR == 5 && __SHADER_TARGET_MINOR >= 1) || __SHADER_TARGET_MAJOR >= 6)
 cbuffer injected_buffer : register(b13, space50) {
 #elif (__SHADER_TARGET_MAJOR < 5) || ((__SHADER_TARGET_MAJOR == 5) && (__SHADER_TARGET_MINOR < 1))
@@ -127,6 +130,7 @@ cbuffer injected_buffer : register(b13) {
 #endif
   ShaderInjectData shader_injection : packoffset(c0);
 }
+#endif
 
 #if (__SHADER_TARGET_MAJOR >= 6)
 #pragma dxc diagnostic ignored "-Wparentheses-equality"

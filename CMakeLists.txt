@@ -64,6 +64,9 @@ endif()
 add_executable(embed_file src/embed_file.cpp)
 # Helper executable that analyzes shader #include dependencies and outputs .d files
 add_executable(analyze_shader_deps src/analyze_shader_deps.cpp)
+# Helper executable that packs compressed HLSL sources and DXC binaries for runtime optimization
+add_executable(pack_baked_bundle src/pack_baked_bundle.cpp)
+target_link_libraries(pack_baked_bundle PRIVATE cabinet)
 add_executable(decomp ./src/decompiler/cli.cpp)
 add_executable(mcp_bridge src/apps/mcp_bridge/main.cpp)
 
@@ -88,6 +91,11 @@ function(generate_resource_rc ADDON)
     list(APPEND STRIPPED_VERSION_LIST "${V_STRIPPED}")
   endforeach()
   list(JOIN STRIPPED_VERSION_LIST "," VERSION_FALLBACK)
+
+  set(EXTRA_RC_CONTENT "")
+  if(ARGC GREATER 1)
+    set(EXTRA_RC_CONTENT "${ARGV1}")
+  endif()
 
   set(RESOURCE_RC_CONTENT "
 #include <winver.h>
@@ -125,6 +133,7 @@ BEGIN
   END
 END
 
+${EXTRA_RC_CONTENT}
 ")
 
   # Write the content to the resource file
@@ -711,7 +720,55 @@ foreach(FILE ${ADDON_FILES})
   add_compile_definitions(NOMINMAX)
   add_library(${ADDON} MODULE ${FILE})
   build_shader_target(${ADDON} ${ADDON_PATH})
-  generate_resource_rc(${ADDON})
+  if(ADDON STREQUAL "ue-extended")
+    set(UE_EXTENDED_BAKED_SOURCES_BIN "${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/baked_sources.bin")
+    set(UE_EXTENDED_BAKED_SOURCES_DEP "${CMAKE_CURRENT_BINARY_DIR}/${ADDON}/baked_sources.d")
+    set(UE_EXTENDED_BAKED_DXC_BIN "${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/baked_dxc.bin")
+    cmake_path(GET DXC_BIN PARENT_PATH DXC_BIN_DIR)
+    find_file(DXCOMPILER_DLL dxcompiler.dll HINTS "${DXC_BIN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/bin" REQUIRED)
+    find_file(DXIL_DLL dxil.dll HINTS "${DXC_BIN_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/bin" REQUIRED)
+    file(GLOB_RECURSE UE_EXTENDED_BAKED_SOURCE_FILES CONFIGURE_DEPENDS
+      "${ADDON_PATH}/*.hlsl"
+      "${ADDON_PATH}/*.hlsli"
+      "${ADDON_PATH}/shared.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/*.hlsl"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/*.hlsli"
+    )
+    add_custom_command(
+      OUTPUT "${UE_EXTENDED_BAKED_SOURCES_BIN}"
+      COMMAND $<TARGET_FILE:pack_baked_bundle> sources
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "games/${ADDON}"
+        "${UE_EXTENDED_BAKED_SOURCES_BIN}"
+        "${UE_EXTENDED_BAKED_SOURCES_DEP}"
+      DEPENDS pack_baked_bundle ${UE_EXTENDED_BAKED_SOURCE_FILES}
+      DEPFILE "${UE_EXTENDED_BAKED_SOURCES_DEP}"
+      COMMENT "Packing compressed HLSL sources for ${ADDON}"
+    )
+    add_custom_command(
+      OUTPUT "${UE_EXTENDED_BAKED_DXC_BIN}"
+      COMMAND $<TARGET_FILE:pack_baked_bundle> dxc
+        "${DXCOMPILER_DLL}"
+        "${DXIL_DLL}"
+        "${UE_EXTENDED_BAKED_DXC_BIN}"
+      DEPENDS pack_baked_bundle "${DXCOMPILER_DLL}" "${DXIL_DLL}"
+      COMMENT "Packing compressed DXC compiler DLLs for ${ADDON}"
+    )
+    add_custom_target(${ADDON}-baked-bundles
+      DEPENDS "${UE_EXTENDED_BAKED_SOURCES_BIN}" "${UE_EXTENDED_BAKED_DXC_BIN}"
+    )
+    generate_resource_rc(${ADDON}
+      "RENODX_BAKED_SOURCES RCDATA \"${UE_EXTENDED_BAKED_SOURCES_BIN}\"\nRENODX_BAKED_DXC RCDATA \"${UE_EXTENDED_BAKED_DXC_BIN}\"\n"
+    )
+    set_source_files_properties(
+      "${CMAKE_CURRENT_BINARY_DIR}/${ADDON}.include/resource.rc"
+      PROPERTIES OBJECT_DEPENDS "${UE_EXTENDED_BAKED_SOURCES_BIN};${UE_EXTENDED_BAKED_DXC_BIN}"
+    )
+    add_dependencies(${ADDON} ${ADDON}-baked-bundles)
+    target_link_libraries(${ADDON} PRIVATE cabinet)
+  else()
+    generate_resource_rc(${ADDON})
+  endif()
   add_dependencies(${ADDON} ${ADDON}-shaders)
   add_dependencies(${ADDON} detours)
   target_link_libraries(${ADDON} PRIVATE detours)
