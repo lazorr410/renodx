@@ -2,11 +2,44 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdlib>
+#include <string_view>
+
 using Microsoft::WRL::ComPtr;
 
 int main() {
   ComPtr<IDXGIFactory6> factory;
   if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return 1;
+
+  char* test_mode = nullptr;
+  size_t test_mode_size = 0u;
+  const bool device_reload_mode = _dupenv_s(
+                                     &test_mode,
+                                     &test_mode_size,
+                                     "RENODX_SHADER_INJECTION_TEST_MODE") == 0
+                                 && test_mode != nullptr
+                                 && std::string_view(test_mode) == "device-reload";
+  std::free(test_mode);
+  std::array<void*, 2> reserved_images = {};
+  if (device_reload_mode) {
+    for (auto& reserved_image : reserved_images) {
+      ComPtr<ID3D12Device> probe_device;
+      if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&probe_device)))) return 5;
+      const auto module = GetModuleHandleW(L"shader_injection_behavior_addon.addon64");
+      if (module == nullptr) return 6;
+      const auto* dos_header = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+      const auto* nt_headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+          reinterpret_cast<const std::byte*>(module) + dos_header->e_lfanew);
+      const auto image_size = nt_headers->OptionalHeader.SizeOfImage;
+      probe_device.Reset();
+      if (GetModuleHandleW(L"shader_injection_behavior_addon.addon64") != nullptr) return 7;
+      // A same-address reload hides stale module callbacks. Keep the old image unavailable.
+      reserved_image = VirtualAlloc(module, image_size, MEM_RESERVE, PAGE_NOACCESS);
+      if (reserved_image != module) return 8;
+    }
+  }
 
   ComPtr<ID3D12Device> device;
   if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return 2;
@@ -84,5 +117,11 @@ int main() {
 
   overflow_root_signature.Reset();
   root_signature.Reset();
+  device.Reset();
+  for (auto* reserved_image : reserved_images) {
+    if (reserved_image != nullptr) {
+      VirtualFree(reserved_image, 0u, MEM_RELEASE);
+    }
+  }
   return 0;
 }

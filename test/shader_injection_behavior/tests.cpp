@@ -24,14 +24,20 @@ bool Copy(const fs::path& source, const fs::path& destination) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 5) {
-    std::cerr << "usage: shader_injection_behavior_tests <mode> <app> <addon> <reshade-dir>\n";
+  if (argc != 5 && argc != 6) {
+    std::cerr << "usage: shader_injection_behavior_tests <mode> <app> <addon> <reshade-dir> [co-addon]\n";
     return 2;
   }
 
   const std::string mode = argv[1];
-  if (mode != "root-signature" && mode != "descriptor-ownership") {
+  if (mode != "root-signature" && mode != "descriptor-ownership" && mode != "device-reload"
+      && mode != "selective" && mode != "selective-coload" && mode != "selective-coload-last" && mode != "baked") {
     std::cerr << "unknown test mode: " << mode << '\n';
+    return 2;
+  }
+
+  if ((mode == "selective-coload" || mode == "selective-coload-last") && argc != 6) {
+    std::cerr << "co-load mode requires an addon path\n";
     return 2;
   }
 
@@ -59,6 +65,12 @@ int main(int argc, char** argv) {
   }
 
   const fs::path result_path = runtime / "result.txt";
+  const fs::path co_addon_name = (mode == "selective-coload-last" ? fs::path("zz-renodx-devkit.addon64")
+                                    : (argc == 6 ? fs::path(argv[5]).filename() : fs::path()));
+  if (argc == 6 && !Copy(fs::absolute(argv[5]), runtime / co_addon_name)) {
+    std::cerr << "failed to stage co-loaded addon\n";
+    return 3;
+  }
   SetEnvironmentVariableW(L"RENODX_ROOT_SIGNATURE_RESULT", result_path.c_str());
   SetEnvironmentVariableA("RENODX_SHADER_INJECTION_TEST_MODE", mode.c_str());
 
@@ -98,9 +110,11 @@ int main(int argc, char** argv) {
                             || log.find("RenoDX D3D12 Root Signature Test") != std::string::npos;
   const bool passed = wait_result == WAIT_OBJECT_0
                       && exit_code == 0u
-                      && result.starts_with("PASS\n")
+                      && (result.starts_with("PASS\n") || result.starts_with("PASS\r\n"))
                       && reshade_loaded
-                      && addon_loaded;
+                      && addon_loaded
+                      && (argc != 6 || log.find(co_addon_name.string()) != std::string::npos)
+                      && (mode != "device-reload" || result.find("device_reload_mode=1\n") != std::string::npos);
 
   std::cout << "runtime=" << runtime << '\n'
             << result;

@@ -43,6 +43,7 @@ bool g_descriptor_ranges_seen = false;
 bool g_descriptor_ranges_owned = false;
 bool g_vulkan_descriptor_conflict_nonfatal = false;
 bool g_descriptor_ownership_mode = false;
+bool g_device_reload_mode = false;
 reshade::api::pipeline_layout g_near_limit_layout = {};
 reshade::api::pipeline_layout g_overflow_layout = {};
 
@@ -91,6 +92,7 @@ void WriteResultIfReady() {
   output << "descriptor_ranges_owned=" << g_descriptor_ranges_owned << '\n';
   output << "vulkan_descriptor_conflict_nonfatal=" << g_vulkan_descriptor_conflict_nonfatal << '\n';
   output << "legacy_default_space_preserved=" << g_legacy_default_space_preserved << '\n';
+  output << "device_reload_mode=" << g_device_reload_mode << '\n';
   g_result_written = true;
 }
 
@@ -385,6 +387,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD reason, LPVOID) {
                 "RENODX_SHADER_INJECTION_TEST_MODE") == 0
             && test_mode != nullptr) {
           g_descriptor_ownership_mode = std::string_view(test_mode) == "descriptor-ownership";
+          g_device_reload_mode = std::string_view(test_mode) == "device-reload";
         }
         std::free(test_mode);
       }
@@ -406,6 +409,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD reason, LPVOID) {
       reshade::unregister_event<reshade::addon_event::destroy_pipeline_layout>(OnDestroyTestPipelineLayout);
       reshade::unregister_event<reshade::addon_event::init_pipeline_layout>(OnAfterInitPipelineLayout);
       reshade::unregister_event<reshade::addon_event::create_pipeline_layout>(OnInspectCreatePipelineLayout);
+      if (g_device_reload_mode) {
+        // Legacy UE entry points detach this utility before mods::shader detaches it again.
+        renodx::utils::shader::Use(reason);
+      }
       if (g_descriptor_ownership_mode) {
         renodx::mods::shader::Use(reason, DESCRIPTOR_OWNERSHIP_CUSTOM_SHADERS, &g_injection);
       } else {
